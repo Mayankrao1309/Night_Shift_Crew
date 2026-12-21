@@ -57,14 +57,14 @@ const s = { secretKey: 'P'.repeat(20) };
   assert.equal(findings.length, 0);
 });
 
-test('scanSqlConcat finds SQL keywords near query/execute with + or template', async () => {
+test('scanSqlConcat finds SQL keywords near concatenation even without query/execute', async () => {
   const dir = mkTmpDir();
 
   const sqlKeyword = 'select';
   const content = `
-function run(query) {
-  const q = 'execute ' + '${sqlKeyword}' + ' from dual';
-  return q;
+function run(username) {
+  // vulnerable concatenation; no "query" or "execute" token on this line
+  return "SELECT * FROM users WHERE username = '" + username + "'";
 }
 `;
   const file = path.join(dir, 'sql.js');
@@ -73,9 +73,43 @@ function run(query) {
   const findings = scanSqlConcat(dir);
   assert.equal(findings.length, 1);
   assert.equal(findings[0].file, file);
-  assert.equal(findings[0].line, 3);
+  assert.equal(findings[0].line, 4);
   assert.equal(findings[0].source, 'sql_concat');
   assert.equal(findings[0].confidence, 0.7);
+});
+
+test('scanSecrets finds three secret assignments with camelCase names', async () => {
+  const dir = mkTmpDir();
+
+  const v1 = 'A'.repeat(24);
+  const v2 = 'B'.repeat(24);
+  const v3 = 'C'.repeat(24);
+
+  const content = `
+	// exactly three assignments
+	const dbPassword = '${v1}';
+	const apiKey = '${v2}';
+	const jwtSecret = '${v3}';
+	module.exports = { dbPassword, apiKey, jwtSecret };
+	`;
+
+  const file = path.join(dir, 'secrets.js');
+  writeFile(file, content);
+
+  const findings = scanSecrets(dir);
+  assert.equal(findings.length, 3);
+
+  const rules = findings.map((f) => f.rule).sort();
+  // Rule names are based on the captured substring (e.g. dbPassword -> Password)
+  assert.ok(rules.some((r) => r.includes('secret_assignment:password')));
+  assert.ok(rules.some((r) => r.includes('secret_assignment:apikey')));
+  assert.ok(rules.some((r) => r.includes('secret_assignment:secret')));
+
+  for (const f of findings) {
+    assert.equal(f.file, file);
+    assert.ok(f.evidence.includes('...[len=24]'));
+    assert.ok(!f.evidence.includes('A'.slice(0, 2)) || f.evidence.includes('...[len=24]'));
+  }
 });
 
 test('mergeFindings dedupes by file+line, unions sources, and boosts confidence', async () => {

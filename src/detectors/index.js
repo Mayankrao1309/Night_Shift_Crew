@@ -60,8 +60,9 @@ function walkDir(root, onFile) {
 
 function scanSecrets(dir) {
   const findings = [];
-  const secretNameRe =
-    /(\bpassword\w*|\bpasswd\w*|\bsecret\w*|\btoken\w*|\bapikey\w*|\bapi_key\w*|\bkey\w*)/i;
+  // Match secret-like substrings inside identifiers (e.g. dbPassword, apiKey, jwtSecret)
+  // rather than requiring a word boundary before the keyword.
+  const secretNameRe = /(password\w*|passwd\w*|secret\w*|token\w*|apikey\w*|api_key\w*|key\w*)/i;
 
   // name : 'value'  or name = "value"  or name: `value`
   const assignRe =
@@ -108,7 +109,6 @@ function scanSqlConcat(dir) {
   const findings = [];
 
   const sqlKeywordRe = /(select|insert|update|delete)\b/i;
-  const queryExecRe = /(\bquery\b|\bexecute\b)/i;
 
   walkDir(dir, (filePath) => {
     let content;
@@ -121,10 +121,9 @@ function scanSqlConcat(dir) {
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (!queryExecRe.test(line)) continue;
       if (!sqlKeywordRe.test(line)) continue;
 
-      // Joined with + or ${} template
+      // Joined with + or ${} template (e.g. "SELECT ... '" + username + "'")
       const hasJoin = line.includes('+') || line.includes('${') || line.includes('`');
       if (!hasJoin) continue;
 
