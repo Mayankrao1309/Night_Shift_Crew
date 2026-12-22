@@ -1,5 +1,5 @@
 import { buildReport } from '../report/index.js';
-import { appendLine, writeJsonAtomic } from './constants.mjs';
+import { writeJsonAtomic, writeTextAtomic } from './constants.mjs';
 
 export async function writeReport({ runsDir, jobs, records, meta }) {
   const reportPath = `${runsDir}/report.md`;
@@ -11,10 +11,6 @@ export async function writeReport({ runsDir, jobs, records, meta }) {
 export async function writeReportText({ runsDir, jobs, records, meta }) {
   const reportPath = `${runsDir}/report.md`;
   const report = buildReport(jobs, records, meta);
-  const fs = await import('node:fs/promises');
-  await fs.mkdir(`${runsDir}`, { recursive: true });
-  const tmp = `${reportPath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmp, report, 'utf8');
-  await fs.rename(tmp, reportPath);
+  await writeTextAtomic(reportPath, report);
   return { report, reportPath };
 }

@@ -60,6 +60,29 @@ export async function runNightShift({ demo = false, injected }) {
     await appendLine(runJsonlPath, line);
   };
 
+  const cleanupStaleTmp = async () => {
+    const candidates = [
+      { dir: runsDir, globSuffix: '.tmp' },
+      { dir: path.join(runsDir, 'jobs'), globSuffix: '.tmp' },
+    ];
+    for (const c of candidates) {
+      try {
+        const entries = await fs.readdir(c.dir);
+        await Promise.all(
+          entries
+            .filter((e) => e.endsWith(c.globSuffix))
+            .map((e) => fs.unlink(path.join(c.dir, e)).catch(() => null)),
+        );
+      } catch {
+        // ignore missing dirs
+      }
+    }
+  };
+
+  await cleanupStaleTmp();
+
+  try { 
+
   const maxJobs = readEnvInt('NIGHTSHIFT_MAX_JOBS', DEFAULT_MAX_JOBS);
   const windowHours = readEnvFloat('NIGHTSHIFT_WINDOW_HOURS', DEFAULT_WINDOW_HOURS);
   const intervalOverrideMs = process.env.NIGHTSHIFT_INTERVAL_MS ? Number(process.env.NIGHTSHIFT_INTERVAL_MS) : undefined;
@@ -125,12 +148,10 @@ export async function runNightShift({ demo = false, injected }) {
       return null;
     }
   };
+  // Use shared temp-write+rename helper with Windows rename retry.
+  const { writeAtomicTempRenameSync } = await import('./constants.mjs');
   const writeJobStateAtomicSync = (id, obj) => {
-    const tmp = `${jobStatePath(id)}.${process.pid}.${Date.now()}.tmp`;
-    const dir = pathSync.dirname(jobStatePath(id));
-    fsSync.mkdirSync(dir, { recursive: true });
-    fsSync.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
-    fsSync.renameSync(tmp, jobStatePath(id));
+    writeAtomicTempRenameSync(jobStatePath(id), { json: obj });
   };
 
   const injectedRunFix = injected?.runFix;
@@ -314,17 +335,28 @@ export async function runNightShift({ demo = false, injected }) {
   await log({ kind: 'run_finished', status: res.status });
 
   return res;
+  } catch (e) {
+    try {
+      await log({ kind: 'fatal_error', message: e?.message, name: e?.name, stack: e?.stack });
+    } catch {
+      // best-effort
+    }
+    console.error(e && e.stack ? e.stack : String(e));
+    process.stderr.write(e && e.stack ? e.stack + '\n' : String(e) + '\n');
+    throw e;
+  }
 }
 
 export async function main() {
   const demo = process.env.NIGHTSHIFT_DEMO === '1';
   const res = await runNightShift({ demo });
-  if (res && res.status && res.status !== 'succeeded') process.exitCode = 1;
+  if (res && res.status && res.status !== 'succeeded') process.exit(1);
+  process.exit(0);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((e) => {
     console.error(e && e.stack ? e.stack : String(e));
-    process.exitCode = 1;
+    process.exit(1);
   });
 }

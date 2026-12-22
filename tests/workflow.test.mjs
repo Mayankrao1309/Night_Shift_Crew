@@ -34,6 +34,13 @@ test('kill-and-resume preserves finished jobs state (SIGKILL)', async () => {
 
   const finishedBeforeKill = new Map();
 
+  let childExited = false;
+  let childExitCode = null;
+  child.on('exit', (c) => {
+    childExited = true;
+    childExitCode = c;
+  });
+
   while (Date.now() - startedAt < timeoutMs) {
     try {
       const queuePath = path.join(runsDir, 'queue.json');
@@ -73,7 +80,13 @@ test('kill-and-resume preserves finished jobs state (SIGKILL)', async () => {
   }
 
   // If we couldn't observe any finished job within 20s, fail.
-  assert.ok(finishedBeforeKill.size > 0, 'Expected at least one finished job before kill');
+  assert.ok(
+    finishedBeforeKill.size > 0,
+    `Expected at least one finished job before kill (childExited=${childExited}, code=${childExitCode}).`,
+  );
+  if (childExited && finishedBeforeKill.size === 0) {
+    assert.fail(`child exited before first job verification (code=${childExitCode}).`);
+  }
 
   // Kill immediately after the observation.
   child.kill('SIGKILL');
@@ -107,15 +120,18 @@ test('kill-and-resume preserves finished jobs state (SIGKILL)', async () => {
   // every job in runs/queue.json ends finished
   for (const qj of queueJobs) {
     const st = finalById.get(qj.id);
-    assert.ok(st, `Missing job state for ${qj.id}`);
-    assert.ok(['verified', 'fixed', 'autofixed'].includes(st.status), `Job ${qj.id} not finished; status=${st.status}`);
+    assert.ok(st, `Missing job state for ${qj.id} (childExited=${childExited}, code=${childExitCode}).`);
+    assert.ok(
+      ['verified', 'fixed', 'autofixed'].includes(st.status),
+      `Job ${qj.id} not finished; status=${st.status} (childExited=${childExited}, code=${childExitCode}).`,
+    );
   }
 
   // every job with status 'verified' observed before the kill still has fixRunCount === 1 and verifyRunCount === 1
   for (const [jobId, counts] of finishedBeforeKill.entries()) {
     const st = finalById.get(jobId);
-    assert.ok(st, `Missing pre-kill finished job state for ${jobId}`);
-    const msgPrefix = `Pre-kill finished job ${jobId} (observed status=${counts.observedStatus})`;
+    assert.ok(st, `Missing pre-kill finished job state for ${jobId} (childExited=${childExited}, code=${childExitCode}).`);
+    const msgPrefix = `Pre-kill finished job ${jobId} (observed status=${counts.observedStatus}, childExited=${childExited}, code=${childExitCode})`;
     assert.equal(
       st.fixRunCount,
       1,
@@ -179,6 +195,13 @@ test('kill-during-verify reruns verify on resume and does not rerun verify for a
   /** @type {Array<{id:string, fixRunCount:number, verifyRunCount:number, status:string}>} */
   let preKillVerifiedJobs = [];
 
+  let childExited = false;
+  let childExitCode = null;
+  child.on('exit', (c) => {
+    childExited = true;
+    childExitCode = c;
+  });
+
   while (Date.now() - startedAt < timeoutMs) {
     try {
       const queuePath = path.join(runsDir, 'queue.json');
@@ -214,7 +237,13 @@ test('kill-during-verify reruns verify on resume and does not rerun verify for a
     await new Promise((r) => setTimeout(r, 100));
   }
 
-  assert.ok(verifyingJobId != null, 'Expected to observe at least one job in status=verifying before kill');
+  assert.ok(
+    verifyingJobId != null,
+    `Expected to observe at least one job in status=verifying before kill (childExited=${childExited}, code=${childExitCode}).`,
+  );
+  if (childExited && verifyingJobId == null) {
+    assert.fail(`child exited before first verify state observation (code=${childExitCode}).`);
+  }
 
   // Kill immediately after the observation.
   child.kill('SIGKILL');
@@ -247,9 +276,12 @@ test('kill-during-verify reruns verify on resume and does not rerun verify for a
   // every job in runs/queue.json ends finished (demo statuses)
   for (const qj of queueJobs) {
     const st = finalById.get(qj.id);
-    assert.ok(st, `Missing job state for ${qj.id}`);
+    assert.ok(st, `Missing job state for ${qj.id} (childExited=${childExited}, code=${childExitCode}).`);
     // keep the assertion strict by explicitly listing finished statuses
-    assert.ok(['verified', 'fixed', 'autofixed', 'skipped', 'flagged'].includes(st.status), `Job ${qj.id} not finished; status=${st.status}`);
+    assert.ok(
+      ['verified', 'fixed', 'autofixed', 'skipped', 'flagged'].includes(st.status),
+      `Job ${qj.id} not finished; status=${st.status} (childExited=${childExited}, code=${childExitCode}).`,
+    );
   }
 
   // the job that was verifying before kill ends verified and reruns verify exactly once more

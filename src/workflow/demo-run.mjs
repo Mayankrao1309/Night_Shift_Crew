@@ -9,7 +9,10 @@ const demo = true;
 
 // Resume is handled by the runner itself: it checks for checkpoint.json.
 // This wrapper just forces demo mode and provides a stable argv surface for tests.
-await runNightShift({ demo, resume: mode === 'resume' }).catch((e) => {
+try {
+  await runNightShift({ demo, resume: mode === 'resume' });
+} catch (e) {
+  // runNightShift already wrote fatal details to the run log; ensure stderr + non-zero exit.
   console.error(e && e.stack ? e.stack : String(e));
-  process.exitCode = 1;
-});
+  process.exit(1);
+}

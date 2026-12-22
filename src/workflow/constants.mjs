@@ -1,3 +1,7 @@
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+
 export const DEFAULT_MAX_JOBS = 15;
 export const DEFAULT_WINDOW_HOURS = 6.5;
 export const DEFAULT_INTERVAL_FLOOR_MINUTES = 20;
@@ -45,25 +49,79 @@ export function safeJsonParse(text) {
   }
 }
 
-export async function writeJsonAtomic(filePath, data) {
-  // Use fs/promises + temp + rename in workflow code (no edits to existing repo helpers).
+function isRenameRetryableError(e) {
+  if (!e || typeof e !== 'object') return false;
+  const code = e.code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+function renameWithRetrySync(from, to, { retries = 15, minBackoffMs = 20, maxBackoffMs = 100 } = {}) {
+  // Synchronous sleep is fine per request.
+  const fs = require('node:fs');
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (e) {
+      if (!isRenameRetryableError(e)) throw e;
+      if (attempt === retries) throw e;
+      const backoff = minBackoffMs + Math.floor(Math.random() * Math.max(1, maxBackoffMs - minBackoffMs));
+      const end = Date.now() + backoff;
+      while (Date.now() < end) {
+        // spin
+      }
+    }
+  }
+}
+
+async function renameWithRetryAsync(from, to, { retries = 15, minBackoffMs = 20, maxBackoffMs = 100 } = {}) {
+  const fs = await import('node:fs/promises');
+  // fs.promises.rename is a function; keep retry logic in one place.
+  const sleep = async (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (e) {
+      if (!isRenameRetryableError(e)) throw e;
+      if (attempt === retries) throw e;
+      const backoff = minBackoffMs + Math.floor(Math.random() * Math.max(1, maxBackoffMs - minBackoffMs));
+      await sleep(backoff);
+    }
+  }
+}
+
+export async function writeAtomicTempRename(filePath, { text, json } = {}) {
   const fs = await import('node:fs/promises');
   const path = await import('node:path');
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
-  await fs.rename(tmp, filePath);
+  const payload = json !== undefined ? JSON.stringify(json, null, 2) : text;
+  if (payload == null) throw new Error('writeAtomicTempRename: missing payload');
+  await fs.writeFile(tmp, payload, 'utf8');
+  await renameWithRetryAsync(tmp, filePath);
+}
+
+export function writeAtomicTempRenameSync(filePath, { text, json } = {}) {
+  // Uses fs.renameSync retry loop to reliably surface Windows rename failures.
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const payload = json !== undefined ? JSON.stringify(json, null, 2) : text;
+  if (payload == null) throw new Error('writeAtomicTempRenameSync: missing payload');
+  fs.writeFileSync(tmp, payload, 'utf8');
+  renameWithRetrySync(tmp, filePath);
+}
+
+export async function writeJsonAtomic(filePath, data) {
+  return writeAtomicTempRename(filePath, { json: data });
 }
 
 export async function writeTextAtomic(filePath, text) {
-  const fs = await import('node:fs/promises');
-  const path = await import('node:path');
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmp, text, 'utf8');
-  await fs.rename(tmp, filePath);
+  return writeAtomicTempRename(filePath, { text });
 }
 
 export async function appendLine(filePath, line) {
