@@ -275,12 +275,16 @@ async function verify(job, opts = {}) {
     }
 
     // 4. commit & push
-    branch = branch || `nightshift/${job.id || 'unknown-job'}`;
+    branch = job.branch || branch || `nightshift/${job.id || 'unknown-job'}`;
+    if (!String(branch).startsWith('nightshift/')) {
+      throw new Error(`Refusing to push non-nightshift branch: ${branch}`);
+    }
     const commitMessage = `nightshift: fix ${job.rule} in ${job.file}`;
 
     git(['add', '-A'], repoDir);
     git(['commit', '-m', commitMessage], repoDir);
-    git(['push', '-u', 'origin', branch], repoDir);
+    // Allow re-runs to replace earlier pushes.
+    git(['push', '--force', '-u', 'origin', branch], repoDir);
 
     // 5. create or reuse PR
     const title = `Nightshift: ${job.rule}`;
