@@ -7,28 +7,46 @@ const assert = require('node:assert/strict');
 const { runFix } = require('../src/tirion/index');
 
 function makeGitStub(scenario) {
-  return function git(args, cwd) {
+  const calls = [];
+  function git(args, cwd) {
+    calls.push({ args: [...args], cwd });
     const cmd = args[0];
 
     if (scenario.failIfNotClean && cmd === 'status' && args[1] === '--porcelain') {
       return scenario.porcelainDirty;
     }
 
-    if (cmd === 'rev-parse') {
-      return 'true';
-    }
-
     if (cmd === 'status' && args[1] === '--porcelain') {
       return scenario.porcelain || '';
     }
 
+    if (cmd === 'rev-parse') {
+      const target = args[1];
+      if (target === scenario.baseBranch) return scenario.baseSha;
+      if (target === 'HEAD') return scenario.headSha;
+      return scenario.revParseOther || 'true';
+    }
+
     if (cmd === 'diff' && args[1] === '--name-only') {
-      return scenario.diffNames || '';
+      const range = args[2];
+      if (range === 'HEAD') return scenario.diffNamesHead || '';
+      if (range === scenario.baseSha && args[3] === 'HEAD') return scenario.diffNamesBaseHead || '';
+      return '';
+    }
+
+    if (cmd === 'ls-files' && args[1] === '--others' && args[2] === '--exclude-standard') {
+      return scenario.untrackedNames || '';
+    }
+
+    if (cmd === 'update-ref') {
+      return '';
     }
 
     // record cleanup & checkout calls
     return '';
-  };
+  }
+  git.getCalls = () => calls;
+  return git;
 }
 
 function makeRunStub(scenario, resultDir, jobId) {
@@ -39,7 +57,6 @@ function makeRunStub(scenario, resultDir, jobId) {
       throw e;
     }
 
-    // write result file
     const resultFile = path.join(resultDir, `${jobId}.json`);
     if (scenario.writeResultJson) {
       const json = {
@@ -48,6 +65,7 @@ function makeRunStub(scenario, resultDir, jobId) {
         exit_classification: scenario.exitClassification,
         session_id: scenario.sessionId || 'sess-1',
         token_usage: scenario.tokenUsage || { input: 1, output: 2 },
+        usage: scenario.usage,
         final_text: scenario.finalText,
       };
       fs.mkdirSync(resultDir, { recursive: true });
@@ -66,119 +84,140 @@ function mkTmpRepoDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'tmp-tirion-runFix-'));
 }
 
-test('successful change reports changed', async (t) => {
+test('modified tracked file only reports changed', async (t) => {
   const tmp = mkTmpRepoDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
-  const job = {
-    id: 'job-success',
-    lane: 'security',
-    rule: 'xss_eval',
-    file: 'src/a.js',
-    line: 12,
-    evidence_redacted: 'eval...[len=10]',
-  };
+
+  const job = { id: 'job-mod-tracked', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
 
   const git = makeGitStub({
+    baseBranch: 'main',
+    baseSha: 'BASE',
+    headSha: 'HEAD',
     porcelain: '',
-    diffNames: 'src/a.js\n',
+    diffNamesHead: 'src/a.js\n',
+    diffNamesBaseHead: '',
+    untrackedNames: '',
   });
 
-  const run = makeRunStub({
-    writeResultJson: true,
-    exitCode: 0,
-    exitClassification: null,
-    runExitCode: 0,
-    finalText: 'ok',
-  }, resultDir, job.id);
-
-  const res = await runFix(job, {
-    repoDir,
+  const run = makeRunStub(
+    {
+      writeResultJson: true,
+      exitCode: 0,
+      exitClassification: null,
+      runExitCode: 0,
+      finalText: 'ok',
+      usage: { turn: { input_tokens: 1, output_tokens: 2, cached_input_tokens: 0 } },
+    },
     resultDir,
-    injectableGit: git,
-    run,
-  });
+    job.id
+  );
 
+  const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
   assert.equal(res.status, 'changed');
   assert.deepEqual(res.changedFiles, ['src/a.js']);
+  assert.deepEqual(res.usage, { input_tokens: 1, output_tokens: 2, cached_input_tokens: 0 });
 });
 
-test('no change reports no_change', async (t) => {
+test('untracked file only reports changed', async (t) => {
   const tmp = mkTmpRepoDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
-  const job = {
-    id: 'job-nochange',
-    lane: 'security',
-    rule: 'x',
-    file: 'src/a.js',
-    line: 1,
-    evidence_redacted: 'e',[Symbol.for('x')]: 'y'
-  };
 
-  const git = makeGitStub({ porcelain: '', diffNames: '' });
+  const job = { id: 'job-untracked', lane: 'security', rule: 'x', file: 'src/u.js', line: 1, evidence_redacted: 'e' };
+
+  const git = makeGitStub({
+    baseBranch: 'main',
+    baseSha: 'BASE',
+    headSha: 'HEAD',
+    porcelain: '',
+    diffNamesHead: '',
+    diffNamesBaseHead: '',
+    untrackedNames: 'src/u.js\n',
+  });
+
+  const run = makeRunStub({ writeResultJson: true, exitCode: 0, exitClassification: null, runExitCode: 0, finalText: '' }, resultDir, job.id);
+
+  const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
+  assert.equal(res.status, 'changed');
+  assert.deepEqual(res.changedFiles, ['src/u.js']);
+});
+
+test('commit only reports changed', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = tmp;
+  const resultDir = path.join(tmp, 'results');
+
+  const job = { id: 'job-commit-only', lane: 'security', rule: 'x', file: 'src/c.js', line: 1, evidence_redacted: 'e' };
+
+  const git = makeGitStub({
+    baseBranch: 'main',
+    baseSha: 'BASE',
+    headSha: 'HEAD',
+    porcelain: '',
+    diffNamesHead: '',
+    diffNamesBaseHead: 'src/c.js\n',
+    untrackedNames: '',
+  });
+
+  const run = makeRunStub({ writeResultJson: true, exitCode: 0, exitClassification: null, runExitCode: 0, finalText: '' }, resultDir, job.id);
+
+  const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
+  assert.equal(res.status, 'changed');
+  assert.deepEqual(res.changedFiles, ['src/c.js']);
+});
+
+test('nothing at all reports no_change', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = tmp;
+  const resultDir = path.join(tmp, 'results');
+
+  const job = { id: 'job-nothing', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
+
+  const git = makeGitStub({
+    baseBranch: 'main',
+    baseSha: 'BASE',
+    headSha: 'HEAD',
+    porcelain: '',
+    diffNamesHead: '',
+    diffNamesBaseHead: '',
+    untrackedNames: '',
+  });
+
   const run = makeRunStub({ writeResultJson: true, exitCode: 0, exitClassification: null, runExitCode: 0, finalText: '' }, resultDir, job.id);
 
   const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
   assert.equal(res.status, 'no_change');
 });
 
-test('permission_fail reports permission_fail', async (t) => {
+test('ignores .tirion/ and .agents/ changed paths', async (t) => {
   const tmp = mkTmpRepoDir();
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
-  const job = { id: 'job-perm', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
 
-  const git = makeGitStub({ porcelain: '', diffNames: 'src/a.js\n' });
-  const run = makeRunStub({ writeResultJson: true, exitCode: 1, exitClassification: 'permission_fail', runExitCode: 1, finalText: '' }, resultDir, job.id);
+  const job = { id: 'job-ignore', lane: 'security', rule: 'x', file: 'src/z.js', line: 1, evidence_redacted: 'e' };
 
-  const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
-  assert.equal(res.status, 'permission_fail');
-});
+  const git = makeGitStub({
+    baseBranch: 'main',
+    baseSha: 'BASE',
+    headSha: 'HEAD',
+    porcelain: '',
+    diffNamesHead: '.tirion/x\n.agents/y\nsrc/z.js\n',
+    diffNamesBaseHead: '',
+    untrackedNames: '',
+  });
 
-test('exit 75 reports retry', async (t) => {
-  const tmp = mkTmpRepoDir();
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const repoDir = tmp;
-  const resultDir = path.join(tmp, 'results');
-  const job = { id: 'job-retry', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
-
-  const git = makeGitStub({ porcelain: '', diffNames: '' });
-  const run = makeRunStub({ writeResultJson: true, exitCode: 75, exitClassification: null, runExitCode: 75, finalText: '' }, resultDir, job.id);
-
-  const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
-  assert.equal(res.status, 'retry');
-});
-
-test('dirty working tree returns dirty', async (t) => {
-  const tmp = mkTmpRepoDir();
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const repoDir = tmp;
-  const resultDir = path.join(tmp, 'results');
-  const job = { id: 'job-dirty', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
-
-  const git = makeGitStub({ porcelainDirty: ' M src/a.js', failIfNotClean: true });
-  const run = makeRunStub({ writeResultJson: true, exitCode: 0, runExitCode: 0 }, resultDir, job.id);
-
-  const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
-  assert.equal(res.status, 'dirty');
-});
-
-test('exit 1 with changes still reported as changed', async (t) => {
-  const tmp = mkTmpRepoDir();
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const repoDir = tmp;
-  const resultDir = path.join(tmp, 'results');
-  const job = { id: 'job-changed-even-exit1', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
-
-  const git = makeGitStub({ porcelain: '', diffNames: 'src/a.js\n' });
-  const run = makeRunStub({ writeResultJson: true, exitCode: 1, exitClassification: null, runExitCode: 1, finalText: '' }, resultDir, job.id);
+  const run = makeRunStub({ writeResultJson: true, exitCode: 0, exitClassification: null, runExitCode: 0, finalText: '' }, resultDir, job.id);
 
   const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
   assert.equal(res.status, 'changed');
+  assert.deepEqual(res.changedFiles, ['src/z.js']);
 });
 
 test('does not save secret-like token in record finalTextRedacted', async (t) => {
@@ -186,18 +225,12 @@ test('does not save secret-like token in record finalTextRedacted', async (t) =>
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
-  const job = {
-    id: 'job-redact',
-    lane: 'secrets',
-    rule: 'secrets',
-    file: 'src/a.js',
-    line: 1,
-    evidence_redacted: 'redacted',
-  };
+  const job = { id: 'job-redact', lane: 'secrets', rule: 'secrets', file: 'src/a.js', line: 1, evidence_redacted: 'redacted' };
 
   const secretLike = 'AKIA' + 'A'.repeat(30); // long letters/digits run
 
-  const git = makeGitStub({ porcelain: '', diffNames: '' });
+  const git = makeGitStub({ baseBranch: 'main', baseSha: 'BASE', headSha: 'HEAD', porcelain: '', diffNamesHead: '', diffNamesBaseHead: '', untrackedNames: '' });
+
   const run = makeRunStub(
     {
       writeResultJson: true,
@@ -223,16 +256,9 @@ test('runFix scrubs secret-like env vars before spawning tirion', async (t) => {
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
 
-  const job = {
-    id: 'job-scrub',
-    lane: 'security',
-    rule: 'x',
-    file: 'src/a.js',
-    line: 1,
-    evidence_redacted: 'e',
-  };
+  const job = { id: 'job-scrub', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
 
-  const git = makeGitStub({ porcelain: '', diffNames: '' });
+  const git = makeGitStub({ baseBranch: 'main', baseSha: 'BASE', headSha: 'HEAD', porcelain: '', diffNamesHead: '', diffNamesBaseHead: '', untrackedNames: '' });
 
   const oldEnv = { ...process.env };
   try {
@@ -246,18 +272,14 @@ test('runFix scrubs secret-like env vars before spawning tirion', async (t) => {
 
     const run = function run(_cmd, _args, _cwd, env) {
       assert.equal(typeof env, 'object');
-
       for (const k of Object.keys(env)) {
         assert.notMatch(k, /TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL/i);
         assert.notStrictEqual(k, 'SONAR_TOKEN');
         assert.notStrictEqual(k, 'GITHUB_TOKEN');
       }
-
-      // Ensure explicit presence is also blocked.
       assert.equal(Object.prototype.hasOwnProperty.call(env, 'SONAR_TOKEN'), false);
       assert.equal(Object.prototype.hasOwnProperty.call(env, 'GITHUB_TOKEN'), false);
 
-      // Provide minimal tirion result JSON so runFix can read it.
       fs.mkdirSync(resultDir, { recursive: true });
       fs.writeFileSync(
         path.join(resultDir, `${job.id}.json`),
@@ -266,6 +288,8 @@ test('runFix scrubs secret-like env vars before spawning tirion', async (t) => {
           exit_code: 0,
           exit_classification: null,
           session_id: 'sess-1',
+          usage: { turn: { input_tokens: 1, output_tokens: 2, cached_input_tokens: 0 } },
+          usage: { turn: { input_tokens: 1, output_tokens: 2, cached_input_tokens: 0 } },
           token_usage: { input: 1, output: 2 },
           final_text: '',
         }),

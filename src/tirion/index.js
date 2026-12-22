@@ -68,7 +68,8 @@ function buildTaskText(job) {
       '- eval -> safe parsing',
       '- Math.random token -> crypto.randomBytes',
       '- md5 -> sha256',
-      '- SQL string concatenation -> parameterized query object {text, values}'
+      '- SQL string concatenation -> parameterized query object {text, values}',
+      'Keep the change small. For eval, write a compact recursive-descent arithmetic parser of at most 60 lines. Do not add files.'
     );
   } else if (lane === 'secrets') {
     laneSpecific.push(
@@ -107,38 +108,45 @@ function ensureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
-function listGitChangedFiles(git, repoDir) {
-  let diffNames = '';
-  try {
-    diffNames = git(['diff', '--name-only', 'base..HEAD'], repoDir);
-  } catch {
-    diffNames = '';
+function listGitChangedFiles(git, repoDir, { baseSha, excludePrefixSet } = {}) {
+  const excludePrefixes = excludePrefixSet || new Set(['.tirion/', '.agents/']);
+
+  const isExcluded = (p) => {
+    const s = String(p || '');
+    for (const pref of excludePrefixes) {
+      if (s.startsWith(pref)) return true;
+    }
+    return false;
+  };
+
+  function safeGit(args) {
+    try {
+      return git(args, repoDir);
+    } catch {
+      return '';
+    }
   }
-  const diffFiles = diffNames
+
+  const diffHeadNames = safeGit(['diff', '--name-only', 'HEAD']);
+  const diffHeadFiles = diffHeadNames
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  let porcelain = '';
-  try {
-    porcelain = git(['status', '--porcelain'], repoDir);
-  } catch {
-    porcelain = '';
-  }
+  const untrackedNames = safeGit(['ls-files', '--others', '--exclude-standard']);
+  const untrackedFiles = untrackedNames
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
-  const untracked = [];
-  for (const line of porcelain.split(/\r?\n/)) {
-    const l = line.trim();
-    if (!l) continue;
-    // Typical porcelain: '?? file'
-    if (l.startsWith('?? ')) {
-      untracked.push(l.slice(3).trim());
-      continue;
-    }
-  }
+  const diffBaseHeadNames = baseSha ? safeGit(['diff', '--name-only', String(baseSha), 'HEAD']) : '';
+  const diffBaseHeadFiles = diffBaseHeadNames
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
-  const set = new Set([...diffFiles, ...untracked]);
-  return [...set];
+  const set = new Set([...diffHeadFiles, ...untrackedFiles, ...diffBaseHeadFiles]);
+  return [...set].filter((p) => !isExcluded(p));
 }
 
 function parseExitDecision({ exitCode, exitClassification, changedFiles }) {
@@ -221,7 +229,15 @@ async function runFix(job, opts) {
     };
   }
 
-  // 2. checkout baseBranch, then create branch nightshift/<job.id>
+  // 2. Record baseSha before switching branches
+  let baseSha = null;
+  try {
+  	baseSha = git(['rev-parse', baseBranch], repoDir);
+  } catch {
+  	baseSha = null;
+  }
+
+  // 3. checkout baseBranch, then create branch nightshift/<job.id>
   const jobId = job && job.id ? String(job.id) : 'unknown-job';
   const branch = `nightshift/${jobId}`;
   git(['checkout', baseBranch], repoDir);
@@ -283,43 +299,17 @@ async function runFix(job, opts) {
   if (typeof exit_classification === 'string') classification = exit_classification;
 
   if (resultJson && typeof resultJson.session_id === 'string') sessionId = resultJson.session_id;
-  if (resultJson && typeof resultJson.token_usage !== 'undefined') usage = resultJson.token_usage;
+  // token usage: prefer resultJson.usage.turn
+  if (resultJson && resultJson.usage && resultJson.usage.turn && typeof resultJson.usage.turn === 'object') {
+  	usage = resultJson.usage.turn;
+  } else if (resultJson && typeof resultJson.token_usage !== 'undefined') {
+  	usage = resultJson.token_usage;
+  }
   if (resultJson && typeof resultJson.outcome === 'string') outcome = resultJson.outcome;
   if (resultJson && typeof resultJson.final_text !== 'undefined') finalText = resultJson.final_text;
 
   // 6. compute changedFiles
-  // Prefer diff from current ref range if base..HEAD exists in repo.
-  // Since we switched branches, base..HEAD should exist only if baseBranch ref exists.
-  // In tests we stub git output; changedFiles is computed from stubs.
-  const changedFiles = (() => {
-    let diffFiles = [];
-    try {
-      // use generic git diff against baseBranch
-      const out = git(['diff', '--name-only', `${baseBranch}..HEAD`], repoDir);
-      diffFiles = out
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    } catch {
-      diffFiles = [];
-    }
-
-    let porcelain = '';
-    try {
-      porcelain = git(['status', '--porcelain'], repoDir);
-    } catch {
-      porcelain = '';
-    }
-
-    const untracked = [];
-    for (const line of porcelain.split(/\r?\n/)) {
-      const l = line.trim();
-      if (!l) continue;
-      if (l.startsWith('?? ')) untracked.push(l.slice(3).trim());
-    }
-
-    return [...new Set([...diffFiles, ...untracked])];
-  })();
+  const changedFiles = listGitChangedFiles(git, repoDir, { baseSha });
 
   // 7. decide status
   const decided = parseExitDecision({ exitCode, exitClassification: classification, changedFiles });
@@ -327,6 +317,26 @@ async function runFix(job, opts) {
 
   const notesParts = [];
   if (runError) notesParts.push(`tirion run error: ${runError && runError.message ? runError.message : String(runError)}`);
+
+  // 7b. If we didn't decide changed but HEAD differs from baseSha, save a ref
+  // before deleting the branch.
+  if (status !== 'changed' && baseSha) {
+  	let headSha = null;
+  	try {
+  		headSha = git(['rev-parse', 'HEAD'], repoDir);
+  	} catch {
+  		headSha = null;
+  	}
+  	if (headSha && headSha !== String(baseSha)) {
+  		const lostRef = `refs/nightshift-lost/${jobId}`;
+  		try {
+  			git(['update-ref', lostRef, 'HEAD'], repoDir);
+  		} catch {
+  			// ignore
+  		}
+  		notesParts.push(`saved lost commit to ${lostRef}`);
+  	}
+  }
   if (outcome) notesParts.push(`outcome: ${outcome}`);
   const notes = sanitizeNotes(notesParts.join('; '));
 
