@@ -1,0 +1,272 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+
+function tempDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return dir;
+}
+
+test('kill-and-resume preserves finished jobs state (SIGKILL)', async () => {
+  const dir = tempDir('nightshift-workflow-');
+  const script = path.join(process.cwd(), 'src/workflow/demo-run.mjs');
+
+  const env = {
+    ...process.env,
+    NIGHTSHIFT_TARGET_DIR: dir,
+    NIGHTSHIFT_DEMO: '1',
+  };
+
+  const targetDir = dir;
+  const runsDir = path.join(targetDir, 'runs');
+  const jobsDir = path.join(runsDir, 'jobs');
+
+  // 1) Start demo child process. Poll runs/jobs/*.json every 100ms until at least one job is finished.
+  const child = spawn(process.execPath, [script], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  // In demo mode, each fix step is ~1s. We kill as soon as we can confirm at least one job finished,
+  // which should leave at least one unfinished job at that moment.
+  const startedAt = Date.now();
+  const timeoutMs = 45_000;
+
+  const finishedBeforeKill = new Map();
+
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const queuePath = path.join(runsDir, 'queue.json');
+      if (!fs.existsSync(queuePath)) {
+        await new Promise((r) => setTimeout(r, 100));
+        continue;
+      }
+
+      const jobFiles = fs.existsSync(jobsDir)
+        ? fs.readdirSync(jobsDir).filter((f) => f.endsWith('.json'))
+        : [];
+
+      const finishedNow = [];
+      for (const f of jobFiles) {
+        const obj = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+        const status = obj.status;
+        // Only treat the final status 'verified' as finished.
+        const isFinished = status === 'verified';
+        if (isFinished) finishedNow.push(obj);
+      }
+
+      if (finishedNow.length > 0) {
+        for (const obj of finishedNow) {
+          finishedBeforeKill.set(obj.id, {
+            observedStatus: obj.status,
+            fixRunCount: obj.fixRunCount ?? 0,
+            verifyRunCount: obj.verifyRunCount ?? 0,
+          });
+        }
+        break;
+      }
+    } catch {
+      // ignore partial writes / missing files during startup
+    }
+
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  // If we couldn't observe any finished job within 20s, fail.
+  assert.ok(finishedBeforeKill.size > 0, 'Expected at least one finished job before kill');
+
+  // Kill immediately after the observation.
+  child.kill('SIGKILL');
+
+  // 2) Resume with the same target dir.
+  const child2 = spawn(process.execPath, [script, 'resume'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let child2Out = '';
+  let child2Err = '';
+  child2.stdout.on('data', (d) => (child2Out += d.toString('utf8')));
+  child2.stderr.on('data', (d) => (child2Err += d.toString('utf8')));
+
+  const code = await new Promise((resolve) => child2.on('exit', (c) => resolve(c)));
+  if (code !== 0) {
+    assert.fail(`child2 exited with code ${code}. stderr:\n${child2Err}\nstdout:\n${child2Out}`);
+  }
+
+  // Load queue and final job state.
+  const queue = JSON.parse(fs.readFileSync(path.join(runsDir, 'queue.json'), 'utf8'));
+  const queueJobs = queue.jobs;
+  assert.ok(Array.isArray(queueJobs) && queueJobs.length > 0);
+
+  const jobFiles = fs.existsSync(jobsDir) ? fs.readdirSync(jobsDir).filter((f) => f.endsWith('.json')) : [];
+
+  // 4) Assert all of these invariants.
+  const finalById = new Map();
+  for (const f of jobFiles) {
+    const obj = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+    finalById.set(obj.id, obj);
+  }
+
+  // every job in runs/queue.json ends finished
+  for (const qj of queueJobs) {
+    const st = finalById.get(qj.id);
+    assert.ok(st, `Missing job state for ${qj.id}`);
+    assert.ok(['verified', 'fixed', 'autofixed'].includes(st.status), `Job ${qj.id} not finished; status=${st.status}`);
+  }
+
+  // every job with status 'verified' observed before the kill still has fixRunCount === 1 and verifyRunCount === 1
+  for (const [jobId, counts] of finishedBeforeKill.entries()) {
+    const st = finalById.get(jobId);
+    assert.ok(st, `Missing pre-kill finished job state for ${jobId}`);
+    const msgPrefix = `Pre-kill finished job ${jobId} (observed status=${counts.observedStatus})`;
+    assert.equal(
+      st.fixRunCount,
+      1,
+      `${msgPrefix} reran fix; fixRunCount=${st.fixRunCount} (was observed ${counts.fixRunCount})`,
+    );
+    assert.equal(
+      st.verifyRunCount,
+      1,
+      `${msgPrefix} reran verify; verifyRunCount=${st.verifyRunCount} (was observed ${counts.verifyRunCount})`,
+    );
+  }
+
+  // no job has fixRunCount greater than 2
+  for (const [jobId, st] of finalById.entries()) {
+    assert.ok((st.fixRunCount ?? 0) <= 2, `Job ${jobId} has fixRunCount > 2: ${st.fixRunCount}`);
+  }
+
+  // the run log in runs/ contains a "resumed" event
+  const runJsonls = fs.readdirSync(runsDir).filter((f) => f.endsWith('.jsonl'));
+  assert.ok(runJsonls.length > 0, 'Expected at least one run*.jsonl log file');
+  let sawResumed = false;
+  for (const f of runJsonls) {
+    const logPath = path.join(runsDir, f);
+    const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/).filter(Boolean);
+    for (const line of lines) {
+      if (line.includes('"kind":"resumed"') || line.includes('"kind": "resumed"')) {
+        sawResumed = true;
+        break;
+      }
+    }
+    if (sawResumed) break;
+  }
+  assert.ok(sawResumed, 'Expected run log to contain a resumed event');
+
+  // the number of job files equals the queue length
+  assert.equal(jobFiles.length, queueJobs.length, 'Expected one job state file per queue job');
+});
+
+test('kill-during-verify reruns verify on resume and does not rerun verify for already-verified jobs', async () => {
+  const dir = tempDir('nightshift-workflow-verify-');
+  const script = path.join(process.cwd(), 'src/workflow/demo-run.mjs');
+
+  const env = {
+    ...process.env,
+    NIGHTSHIFT_TARGET_DIR: dir,
+    NIGHTSHIFT_DEMO: '1',
+    NIGHTSHIFT_DEMO_VERIFY_MS: '3000',
+  };
+
+  const targetDir = dir;
+  const runsDir = path.join(targetDir, 'runs');
+  const jobsDir = path.join(runsDir, 'jobs');
+
+  // 1) Start demo child process. Poll runs/jobs/*.json until one job is in 'verifying'.
+  const child = spawn(process.execPath, [script], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+
+  const startedAt = Date.now();
+  const timeoutMs = 45_000;
+
+  let verifyingJobId = null;
+  /** @type {Array<{id:string, fixRunCount:number, verifyRunCount:number, status:string}>} */
+  let preKillVerifiedJobs = [];
+
+  while (Date.now() - startedAt < timeoutMs) {
+    try {
+      const queuePath = path.join(runsDir, 'queue.json');
+      if (!fs.existsSync(queuePath)) {
+        await new Promise((r) => setTimeout(r, 100));
+        continue;
+      }
+
+      const jobFiles = fs.existsSync(jobsDir) ? fs.readdirSync(jobsDir).filter((f) => f.endsWith('.json')) : [];
+
+      for (const f of jobFiles) {
+        const obj = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+        if (obj.status === 'verifying' && verifyingJobId == null) {
+          verifyingJobId = obj.id;
+        }
+      }
+
+      // Capture any jobs already verified at the moment we observe verifying.
+      if (verifyingJobId != null) {
+        preKillVerifiedJobs = [];
+        for (const f of jobFiles) {
+          const obj = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+          if (obj.status === 'verified') {
+            preKillVerifiedJobs.push({ id: obj.id, fixRunCount: obj.fixRunCount ?? 0, verifyRunCount: obj.verifyRunCount ?? 0, status: obj.status });
+          }
+        }
+        break;
+      }
+    } catch {
+      // ignore partial writes / missing files during startup
+    }
+
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  assert.ok(verifyingJobId != null, 'Expected to observe at least one job in status=verifying before kill');
+
+  // Kill immediately after the observation.
+  child.kill('SIGKILL');
+
+  // 2) Resume with the same target dir.
+  const child2 = spawn(process.execPath, [script, 'resume'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let child2Out = '';
+  let child2Err = '';
+  child2.stdout.on('data', (d) => (child2Out += d.toString('utf8')));
+  child2.stderr.on('data', (d) => (child2Err += d.toString('utf8')));
+
+  const code = await new Promise((resolve) => child2.on('exit', (c) => resolve(c)));
+  if (code !== 0) {
+    assert.fail(`child2 exited with code ${code}. stderr:\n${child2Err}\nstdout:\n${child2Out}`);
+  }
+
+  // Load queue and final job state.
+  const queue = JSON.parse(fs.readFileSync(path.join(runsDir, 'queue.json'), 'utf8'));
+  const queueJobs = queue.jobs;
+  assert.ok(Array.isArray(queueJobs) && queueJobs.length > 0);
+
+  const jobFiles = fs.existsSync(jobsDir) ? fs.readdirSync(jobsDir).filter((f) => f.endsWith('.json')) : [];
+
+  const finalById = new Map();
+  for (const f of jobFiles) {
+    const obj = JSON.parse(fs.readFileSync(path.join(jobsDir, f), 'utf8'));
+    finalById.set(obj.id, obj);
+  }
+
+  // every job in runs/queue.json ends finished (demo statuses)
+  for (const qj of queueJobs) {
+    const st = finalById.get(qj.id);
+    assert.ok(st, `Missing job state for ${qj.id}`);
+    // keep the assertion strict by explicitly listing finished statuses
+    assert.ok(['verified', 'fixed', 'autofixed', 'skipped', 'flagged'].includes(st.status), `Job ${qj.id} not finished; status=${st.status}`);
+  }
+
+  // the job that was verifying before kill ends verified and reruns verify exactly once more
+  const verifyingJobFinal = finalById.get(verifyingJobId);
+  assert.ok(verifyingJobFinal, `Missing final job state for verifying job ${verifyingJobId}`);
+  assert.equal(verifyingJobFinal.status, 'verified', `Verifying job ${verifyingJobId} did not end verified`);
+  assert.equal(verifyingJobFinal.verifyRunCount, 2, `Verifying job ${verifyingJobId} verifyRunCount expected 2, got ${verifyingJobFinal.verifyRunCount}`);
+  assert.equal(verifyingJobFinal.fixRunCount, 1, `Verifying job ${verifyingJobId} fixRunCount expected 1, got ${verifyingJobFinal.fixRunCount}`);
+
+  // every job ends finished
+  assert.equal(jobFiles.length, queueJobs.length, 'Expected one job state file per queue job');
+
+  // any job that was verified before the kill still has verifyRunCount === 1
+  for (const job of preKillVerifiedJobs) {
+    const st = finalById.get(job.id);
+    assert.ok(st, `Missing pre-kill finished job state for ${job.id}`);
+    assert.equal(st.verifyRunCount, 1, `Pre-kill verified job ${job.id} verifyRunCount changed; was ${job.verifyRunCount}, now ${st.verifyRunCount}`);
+    assert.equal(st.status, 'verified', `Pre-kill verified job ${job.id} status changed to ${st.status}`);
+  }
+});

@@ -1,0 +1,330 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  DEFAULT_MAX_JOBS,
+  DEFAULT_WINDOW_HOURS,
+  computeIntervalMs,
+  computeQueueJobsCap,
+  maxQueueSizeForStepLimit,
+  heartbeatEveryMs,
+  paceTimeoutMs,
+  readEnvFloat,
+  readEnvInt,
+  nowIsoDate,
+  appendLine,
+  fileExists,
+  readJsonFile,
+  writeJsonAtomic,
+  writeTextAtomic,
+  formatWarningLine,
+  formatRunJsonlLine,
+} from './constants.mjs';
+
+import { configFromEnv, listIssues } from '../sonar/index.js';
+import { scout } from '../scout/index.js';
+import { getSecretsConfig } from '../config.js';
+import { buildReport } from '../report/index.js';
+import { prepareRepo } from '../git/index.js';
+import { runFix } from '../tirion/index.js';
+import { verify } from '../verify/index.js';
+import { classify } from '../classify/index.js';
+import { writeReportText } from './reporting.mjs';
+
+import { AgentWorkflowRunner, OmegaRuntime, ProviderRegistry, EchoModelProvider, WorkflowNodeTimeoutError } from '@future-agi/omega-core';
+
+import { createCheckpointSaver, loadCheckpoint } from './saver.mjs';
+import { loadOrBuildQueue } from './queue.mjs';
+
+import { buildNightShiftWorkflow } from './workflow.mjs';
+import { createToolRegistry } from './tooling.mjs';
+
+function createRequireForCjs() {
+  // placeholder
+}
+
+export const STEP_LIMIT = 64;
+
+export async function runNightShift({ demo = false, injected }) {
+  const targetDir = process.env.NIGHTSHIFT_TARGET_DIR || process.cwd();
+  const runsDir = path.join(targetDir, 'runs');
+  await fs.mkdir(runsDir, { recursive: true });
+
+  const dateIso = nowIsoDate();
+  const runJsonlPath = path.join(runsDir, `run-${dateIso}.jsonl`);
+
+  const log = async (lineObj) => {
+    const line = formatRunJsonlLine('event', lineObj);
+    await appendLine(runJsonlPath, line);
+  };
+
+  const maxJobs = readEnvInt('NIGHTSHIFT_MAX_JOBS', DEFAULT_MAX_JOBS);
+  const windowHours = readEnvFloat('NIGHTSHIFT_WINDOW_HOURS', DEFAULT_WINDOW_HOURS);
+  const intervalOverrideMs = process.env.NIGHTSHIFT_INTERVAL_MS ? Number(process.env.NIGHTSHIFT_INTERVAL_MS) : undefined;
+
+  if (!(await fileExists(path.join(runsDir, 'queue.json')))) {
+    await log({ kind: 'start_queue', demo });
+  }
+
+  // queue builder
+  const sonarCfg = demo ? { url: 'http://demo', token: 'demo', org: 'demo', project: 'demo' } : configFromEnv();
+  const listIssuesFn = demo ? async () => [] : listIssues;
+
+  const classifyFn = (findings) => classify(findings);
+  const scoutFn = (opts) => scout(opts);
+
+  const queueBuild = await loadOrBuildQueue({
+    targetDir,
+    baseBranch: process.env.NIGHTSHIFT_BASE_BRANCH || 'main',
+    nightshiftMaxJobs: maxJobs,
+    stepLimit: STEP_LIMIT,
+    sonarCfg,
+    listIssues: listIssuesFn,
+    scan: undefined,
+    scoutFn,
+    classifyFn,
+    demo,
+  });
+
+  const jobs = queueBuild.queue;
+
+  // warn if reduced
+  if (queueBuild.warning) {
+    const { droppedJobs } = queueBuild.warning;
+    await log({ kind: 'queue_reduced_warning', droppedJobs });
+    await appendLine(`${runsDir}/warning.log`, formatWarningLine({ dateIso, droppedJobs, queueCap: queueBuild.warning.queueCap }));
+  }
+
+  const checkpoint = await loadCheckpoint(runsDir);
+  const onEvent = createCheckpointSaver({ runsDir });
+
+  // pace intervals based on queue size
+  let intervalMs = computeIntervalMs({ windowHours, intervalOverrideMs, jobsCount: jobs.length });
+  if (demo) intervalMs = 1; // demo: start immediately so SIGKILL hits a running tool step
+  const paceConfig = {
+    intervalMsFor: () => intervalMs,
+    timeoutMsFor: () => {
+      const interval = intervalMs;
+      return interval + 10 * 60 * 1000;
+    },
+  };
+
+  const jobsById = (id) => jobs.find((j) => j.id === id);
+
+  const jobStateDir = path.join(runsDir, 'jobs');
+  await fs.mkdir(jobStateDir, { recursive: true });
+
+  const jobStatePath = (id) => path.join(jobStateDir, `${id}.json`);
+  const readJobState = async (id) => {
+    try {
+      const txt = await fs.readFile(jobStatePath(id), 'utf8');
+      return JSON.parse(txt);
+    } catch {
+      return null;
+    }
+  };
+  const writeJobStateAtomicSync = (id, obj) => {
+    const tmp = `${jobStatePath(id)}.${process.pid}.${Date.now()}.tmp`;
+    const dir = pathSync.dirname(jobStatePath(id));
+    fsSync.mkdirSync(dir, { recursive: true });
+    fsSync.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+    fsSync.renameSync(tmp, jobStatePath(id));
+  };
+
+  const injectedRunFix = injected?.runFix;
+  const injectedVerify = injected?.verify;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fsSync = await import('node:fs');
+  const pathSync = await import('node:path');
+
+  async function demoRunFix({ jobId }) {
+    const state = (await readJobState(jobId)) || { id: jobId, fixRunCount: 0, verifyRunCount: 0, status: 'pending' };
+    if (['fixed', 'verified', 'skipped', 'flagged', 'autofixed'].includes(state.status)) return { status: state.status };
+
+    // If we were killed mid-fix, resume by running fix again and finalizing.
+    const next = {
+      ...state,
+      fixRunCount: (state.fixRunCount || 0) + 1,
+      status: 'fixing',
+      fixStartedAt: new Date().toISOString(),
+    };
+    writeJobStateAtomicSync(jobId, next);
+
+    const workMs = 1000; // demo: long enough that SIGKILL will land mid-fix, ~1s per job
+    await sleep(workMs);
+
+    const final = { ...next, status: 'fixed', fixedAt: new Date().toISOString() };
+    writeJobStateAtomicSync(jobId, final);
+    return { status: 'fixed' };
+  }
+
+  async function demoVerify({ jobId }) {
+    const state = (await readJobState(jobId)) || { id: jobId, fixRunCount: 0, verifyRunCount: 0, status: 'pending' };
+
+    // If we already have a saved final decision, return it without re-running.
+    if (['verified', 'skipped', 'flagged'].includes(state.status)) {
+      return { passed: state.passed ?? true };
+    }
+
+    // If verify was killed mid-run, resume by running verify again and finalizing.
+    if (state.status === 'verifying') {
+      const started = {
+        ...state,
+        verifyRunCount: (state.verifyRunCount || 0) + 1,
+        status: 'verifying',
+        verifyStartedAt: new Date().toISOString(),
+      };
+      writeJobStateAtomicSync(jobId, started);
+
+      const workMs = process.env.NIGHTSHIFT_DEMO_VERIFY_MS ? Number(process.env.NIGHTSHIFT_DEMO_VERIFY_MS) : 10;
+      await sleep(workMs);
+
+      const final = { ...started, status: 'verified', verifiedAt: new Date().toISOString(), passed: true };
+      writeJobStateAtomicSync(jobId, final);
+      return { passed: true, gate: 'OK' };
+    }
+
+    if (state.status !== 'fixed') {
+      // In case verify runs first (shouldn't), treat as failure.
+      const final = { ...state, status: 'failed', reason: 'fix_missing' };
+      await writeJobStateAtomic(jobId, final);
+      return { passed: false };
+    }
+
+    const started = {
+      ...state,
+      verifyRunCount: (state.verifyRunCount || 0) + 1,
+      status: 'verifying',
+      verifyStartedAt: new Date().toISOString(),
+    };
+    writeJobStateAtomicSync(jobId, started);
+
+    const workMs = process.env.NIGHTSHIFT_DEMO_VERIFY_MS ? Number(process.env.NIGHTSHIFT_DEMO_VERIFY_MS) : 10;
+    await sleep(workMs);
+
+    const final = { ...started, status: 'verified', verifiedAt: new Date().toISOString(), passed: true };
+    writeJobStateAtomicSync(jobId, final);
+    return { passed: true, gate: 'OK' };
+  }
+
+  const runFixImpl = injectedRunFix || (demo ? demoRunFix : async ({ jobId }) => {
+    const job = jobsById(jobId);
+    const state = await readJobState(jobId);
+
+    if (state && ['fixed', 'verified', 'skipped', 'flagged', 'autofixed'].includes(state.status)) {
+      return { status: state.status };
+    }
+
+    // If we were killed mid-fix (status='fixing'), run fix again.
+    const previousFixRunCount = state?.fixRunCount || 0;
+
+    // prepareRepo before runFix unless state says PR already opened (not modeled in this repo)
+    await prepareRepo(process.env.NIGHTSHIFT_TARGET_DIR, process.env.NIGHTSHIFT_BASE_BRANCH || 'main', jobId, {});
+    const res = await runFix(job, { ...buildFixOpts(), jobId });
+    const final = {
+      ...(state || { id: jobId, fixRunCount: 0, verifyRunCount: 0 }),
+      status: res.status,
+      fixRunCount: previousFixRunCount + 1,
+    };
+    writeJobStateAtomicSync(jobId, final);
+    return res;
+  });
+
+  const verifyImpl = injectedVerify || (demo ? demoVerify : async ({ jobId }) => {
+    const state = await readJobState(jobId);
+
+    // Return saved final decisions without re-running.
+    if (state && ['verified', 'skipped', 'flagged'].includes(state.status)) {
+      return { passed: state.passed ?? true };
+    }
+
+    // If we were killed mid-verify (status='verifying'), run verify again.
+    const started = {
+      ...(state || { id: jobId, fixRunCount: 0, verifyRunCount: 0 }),
+      status: 'verifying',
+      verifyStartedAt: new Date().toISOString(),
+      verifyRunCount: (state?.verifyRunCount || 0) + 1,
+    };
+    writeJobStateAtomicSync(jobId, started);
+
+    const res = await verify(jobsById(jobId), buildVerifyOpts());
+    const final = {
+      ...started,
+      status: res.passed ? 'verified' : 'failed',
+      prNumber: res.prNumber || null,
+    };
+    writeJobStateAtomicSync(jobId, final);
+    return res;
+  });
+
+  const buildFixOpts = () => ({
+    repoDir: process.env.NIGHTSHIFT_TARGET_DIR,
+    baseBranch: process.env.NIGHTSHIFT_BASE_BRANCH || 'main',
+    jobId: 'n/a',
+    timeoutSec: 300,
+    maxRequests: 40,
+    resultDir: path.join(runsDir, 'results'),
+  });
+
+  const buildVerifyOpts = () => ({
+    repoDir: process.env.NIGHTSHIFT_TARGET_DIR,
+    owner: process.env.NIGHTSHIFT_OWNER,
+    repo: process.env.NIGHTSHIFT_REPO,
+    sonarCfg,
+    baselineFindings: [],
+  });
+
+  // Runtime + provider
+  const providers = new ProviderRegistry();
+  providers.register(new EchoModelProvider({ model: { name: 'echo' } }));
+  const runtime = new OmegaRuntime({
+    tools: createToolRegistry({
+      runFix: ({ jobId }) => runFixImpl({ jobId }),
+      verify: ({ jobId }) => verifyImpl({ jobId }),
+      paceTool: async ({ jobId }) => ({ waitedMs: intervalMs, jobId }),
+      buildMetaReporterArgs: async ({ jobId }) => ({ jobId }),
+    }),
+    providers,
+  });
+
+  const toolRegistry = runtime.tools;
+
+  // Build workflow definition (omega-core graph)
+  const toolStepsTools = toolRegistry;
+  const workflow = buildNightShiftWorkflow({
+    tools: toolStepsTools,
+    jobs,
+    runnerCtx: { runsDir, checkpoint },
+    onEvent,
+    paceConfig
+  });
+
+  const runner = new AgentWorkflowRunner({ runtime, agents: [], onEvent });
+
+  if (checkpoint && checkpoint.checkpoint) {
+    await log({ kind: 'resumed', workflowRunId: checkpoint.workflowRunId });
+    return runner.resume(workflow, { input: checkpoint.checkpoint.state?.input }, { checkpoint: checkpoint.checkpoint });
+  }
+
+  await log({ kind: 'run_started' });
+  const res = await runner.run(workflow, { input: {} });
+  await log({ kind: 'run_finished', status: res.status });
+
+  return res;
+}
+
+export async function main() {
+  const demo = process.env.NIGHTSHIFT_DEMO === '1';
+  const res = await runNightShift({ demo });
+  if (res && res.status && res.status !== 'succeeded') process.exitCode = 1;
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((e) => {
+    console.error(e && e.stack ? e.stack : String(e));
+    process.exitCode = 1;
+  });
+}
