@@ -150,7 +150,7 @@ test('out of scope resets and returns out_of_scope', async (t) => {
   const repoDir = mkTmpRepo();
   t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
   const calls = [];
-  const git = makeGitStub({ porcelain: '?? zzz.bin', diffNames: '' , calls});
+  const git = makeGitStub({ porcelain: '?? zzz.bin', diffNames: '', calls });
   const scanResult = [];
   const fetchStub = makeFetchStub();
   const sleepStub = makeSleepStub();
@@ -405,4 +405,180 @@ test('missing token throws error naming GITHUB_TOKEN', async (t) => {
     assert.ok(err.message.includes('GITHUB_TOKEN'));
     return true;
   });
+});
+
+test('gate polling waits initialDelaySec before first poll and treats 404 as pending then OK', async (t) => {
+  const repoDir = mkTmpRepo();
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const git = makeGitStub({ porcelain: '', diffNames: 'src/a.js', revBranch: 'feature/1' });
+  const scanResult = [];
+
+  const baseFetch = makeFetchStub({ sonarStatusByCall: ['OK'] });
+  let sonarCall = 0;
+  const customFetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : String(input);
+    if (url.includes('/api/qualitygates/project_status')) {
+      sonarCall++;
+      if (sonarCall <= 2) throw new Error('status 404 pull request not found');
+    }
+    return baseFetch(input, init);
+  };
+
+  const sleepStub = makeSleepStub();
+  const res = await runVerifyWithStubs({
+    repoDir,
+    job: { id: '10', lane: 'security', rule: 'secret_assignment:password', file: 'src/a.js', line: 1, branch: 'nightshift/10' },
+    scanResult,
+    baselineFindings: [],
+    gateStatuses: [],
+    gitStub: git,
+    runStub: makeRunStub(),
+    fetchStub: customFetch,
+    sleepStub,
+    allowedPaths: ['src/'],
+    expectReason: null,
+  });
+
+  assert.equal(res.passed, true);
+  assert.equal(res.gate, 'OK');
+  assert.ok(sleepStub.calls.some((ms) => ms === 60000));
+});
+
+test('gate polling treats 404 as pending until timeout', async (t) => {
+  const repoDir = mkTmpRepo();
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const git = makeGitStub({ porcelain: '', diffNames: 'src/a.js', revBranch: 'feature/1' });
+  const scanResult = [];
+
+  const baseFetch = makeFetchStub();
+  const customFetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : String(input);
+    if (url.includes('/api/qualitygates/project_status')) {
+      throw new Error('status 404 pull request not found');
+    }
+    return baseFetch(input, init);
+  };
+
+  const sleepStub = makeSleepStub();
+  const res = await runVerifyWithStubs({
+    repoDir,
+    job: { id: '11', lane: 'security', rule: 'secret_assignment:password', file: 'src/a.js', line: 1, branch: 'nightshift/11' },
+    scanResult,
+    baselineFindings: [],
+    gateStatuses: [],
+    gitStub: git,
+    runStub: makeRunStub(),
+    fetchStub: customFetch,
+    sleepStub,
+    allowedPaths: ['src/'],
+    expectReason: 'gate_timeout',
+  });
+
+  assert.equal(res.passed, false);
+  assert.equal(res.reason, 'gate_timeout');
+});
+
+test('gate polling throws after three consecutive non-404 errors', async (t) => {
+  const repoDir = mkTmpRepo();
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const git = makeGitStub({ porcelain: '', diffNames: 'src/a.js', revBranch: 'feature/1' });
+  const scanResult = [];
+
+  const baseFetch = makeFetchStub();
+  const customFetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : String(input);
+    if (url.includes('/api/qualitygates/project_status')) {
+      throw new Error('status 500 internal server error');
+    }
+    return baseFetch(input, init);
+  };
+
+  const sleepStub = makeSleepStub();
+  const old = { ...process.env };
+  try {
+    if (process.env.GITHUB_TOKEN) delete process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'token_value_should_not_be_logged';
+
+    await assert.rejects(() => verify({ id: '12', lane: 'security', rule: 'secret_assignment:password', file: 'src/a.js', line: 1, branch: 'nightshift/12' }, {
+    repoDir,
+    baseBranch: 'main',
+    owner: 'o',
+    repo: 'r',
+    sonarCfg: { url: 'https://sonar.example.com', token: 'SONAR_TOKEN', org: 'org', project: 'proj' },
+    baselineFindings: [],
+    gatePollSec: 1,
+    gateTimeoutSec: 30,
+    scan: () => scanResult,
+    allowedPaths: ['src/'],
+    injectableGit: git,
+    run: makeRunStub(),
+    fetch: customFetch,
+    sleep: sleepStub,
+    initialDelaySec: 0,
+  }), (err) => {
+    assert.equal(err.message, 'gate_status_polling_failed');
+    return true;
+  });
+  } finally {
+    process.env = old;
+  }
+});
+
+test('verify leaves repo on baseBranch after thrown error (PR opened keeps local branch)', async (t) => {
+  const repoDir = mkTmpRepo();
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+
+  const calls = [];
+  const git = function(args, cwd) {
+    calls.push({ args: [...args], cwd });
+    const cmd = args[0];
+    if (cmd === 'diff') return 'src/a.js';
+    if (cmd === 'status') return '';
+    if (cmd === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') return 'nightshift/12';
+    if (cmd === 'rev-parse') return 'true';
+    return '';
+  };
+
+  const baseFetch = makeFetchStub();
+  const customFetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : String(input);
+    if (url.includes('/api/qualitygates/project_status')) {
+      throw new Error('status 500 internal server error');
+    }
+    return baseFetch(input, init);
+  };
+
+  const sleepStub = makeSleepStub();
+  const old = { ...process.env };
+  try {
+    if (process.env.GITHUB_TOKEN) delete process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'token_value_should_not_be_logged';
+
+    await assert.rejects(() => verify({ id: '13', lane: 'security', rule: 'secret_assignment:password', file: 'src/a.js', line: 1, branch: 'nightshift/13' }, {
+    repoDir,
+    baseBranch: 'main',
+    owner: 'o',
+    repo: 'r',
+    sonarCfg: { url: 'https://sonar.example.com', token: 'SONAR_TOKEN', org: 'org', project: 'proj' },
+    baselineFindings: [],
+    gatePollSec: 1,
+    gateTimeoutSec: 30,
+    scan: () => [],
+    allowedPaths: ['src/'],
+    injectableGit: git,
+    run: makeRunStub(),
+    fetch: customFetch,
+    sleep: sleepStub,
+    initialDelaySec: 0,
+  }), /gate_status_polling_failed/);
+
+  } finally {
+    process.env = old;
+  }
+
+  assert.ok(calls.some((c) => c.args[0] === 'checkout' && c.args[1] === 'main'));
+  assert.ok(!calls.some((c) => c.args[0] === 'branch' && c.args[1] === '-D'));
 });

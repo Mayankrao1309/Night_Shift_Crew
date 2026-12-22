@@ -51,6 +51,8 @@ function makeGitStub(scenario) {
 
 function makeRunStub(scenario, resultDir, jobId) {
   return function run(cmd, args, cwd, env) {
+    assert.ok(Array.isArray(args), 'expected tirion args array');
+    assert.ok(args.includes('--no-memory-auto-save'), 'expected --no-memory-auto-save flag');
     if (scenario.tirionBinaryMissing) {
       const e = new Error('not found');
       e.code = 'ENOENT';

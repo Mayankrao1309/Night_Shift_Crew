@@ -255,6 +255,7 @@ async function runFix(job, opts) {
     taskText,
     '--access',
     'workspace',
+    '--no-memory-auto-save',
     '--prompt-permission-mode',
     'fail-on-ask',
     '--format',

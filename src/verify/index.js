@@ -133,27 +133,35 @@ async function verify(job, opts = {}) {
   }
 
   let branch = null;
+  let prOpened = false;
 
-  async function reset() {
+  async function reset({ keepBranch } = {}) {
     try {
       git(['checkout', '--', '.'], repoDir);
     } catch {
       // ignore
     }
+
     try {
       git(['clean', '-fd'], repoDir);
     } catch {
       // ignore
     }
+
+    // Always return to baseBranch.
     try {
-      if (branch) git(['checkout', baseBranch], repoDir);
+      git(['checkout', baseBranch], repoDir);
     } catch {
       // ignore
     }
-    try {
-      if (branch) git(['branch', '-D', branch], repoDir);
-    } catch {
-      // ignore
+
+    // Delete local branch only if PR was not opened yet.
+    if (!keepBranch && branch) {
+      try {
+        git(['branch', '-D', branch], repoDir);
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -192,7 +200,6 @@ async function verify(job, opts = {}) {
 
     for (const f of changed) {
       if (!fileInAllowedPaths(f, allowedPaths)) {
-        await reset();
         return {
           passed: false,
           gate: null,
@@ -229,7 +236,6 @@ async function verify(job, opts = {}) {
 
     const originalStillThere = findings.some(sameFamilyNearOriginal);
     if (originalStillThere) {
-      await reset();
       return {
         passed: false,
         gate: null,
@@ -245,7 +251,6 @@ async function verify(job, opts = {}) {
       if (!baselineMap.has(k)) newKeys.push(k);
     }
     if (newKeys.length > 0) {
-      await reset();
       return {
         passed: false,
         gate: null,
@@ -260,7 +265,6 @@ async function verify(job, opts = {}) {
     try {
       await run('node', ['--test'], repoDir, timeoutSec * 1000);
     } catch (e) {
-      await reset();
       return {
         passed: false,
         gate: null,
@@ -329,16 +333,39 @@ async function verify(job, opts = {}) {
 
     const prNumber = prJson && typeof prJson.number === 'number' ? prJson.number : null;
     const prUrl = prNumber ? `https://github.com/${owner}/${repo}/pull/${prNumber}` : null;
+    if (prNumber) prOpened = true;
 
     // 6. poll gate status
+    const initialDelaySec = typeof opts.initialDelaySec === 'number' ? opts.initialDelaySec : 60;
+
     const start = Date.now();
     let last = { status: undefined, failedConditions: [] };
+    let consecutiveNon404Errors = 0;
+
+    if (initialDelaySec > 0) {
+      await sleep(initialDelaySec * 1000);
+    }
+
     while (true) {
-      last = await getGateStatus(sonarCfg, { pullRequest: prNumber });
+      try {
+        last = await getGateStatus(sonarCfg, { pullRequest: prNumber });
+        consecutiveNon404Errors = 0;
+      } catch (e) {
+        const msg = (e && e.message) ? String(e.message) : '';
+        if (msg.includes('status 404')) {
+          // Treat as pending.
+        } else {
+          consecutiveNon404Errors += 1;
+          if (consecutiveNon404Errors >= 3) {
+            // Never include the token in any error.
+            throw new Error('gate_status_polling_failed');
+          }
+        }
+        last = { status: undefined, failedConditions: [] };
+      }
 
       const status = last && last.status ? String(last.status) : undefined;
       if (status === 'OK') {
-        await reset();
         return {
           passed: true,
           gate: 'OK',
@@ -348,7 +375,6 @@ async function verify(job, opts = {}) {
         };
       }
       if (status === 'ERROR') {
-        await reset();
         return {
           passed: false,
           gate: 'ERROR',
@@ -362,7 +388,6 @@ async function verify(job, opts = {}) {
       // NONE or missing treated as pending.
       const elapsedSec = (Date.now() - start) / 1000;
       if (elapsedSec >= gateTimeoutSec) {
-        await reset();
         return {
           passed: false,
           gate: last && last.status ? last.status : undefined,
@@ -375,16 +400,7 @@ async function verify(job, opts = {}) {
       await sleep(gatePollSec * 1000);
     }
   } finally {
-    // Always clean final state by returning to baseBranch.
-    if (originalBranch && originalBranch === baseBranch) {
-      // no-op
-    } else {
-      try {
-        git(['checkout', baseBranch], repoDir);
-      } catch {
-        // ignore
-      }
-    }
+    await reset({ keepBranch: prOpened });
   }
 }
 
