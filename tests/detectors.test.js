@@ -7,7 +7,7 @@ const path = require('node:path');
 const { scanSecrets, scanSqlConcat, mergeFindings } = require('../src/detectors');
 
 function mkTmpDir() {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'night_shift_crew-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'tmp-tirion-detectors-'));
 }
 
 function writeFile(filePath, content) {
@@ -15,8 +15,9 @@ function writeFile(filePath, content) {
   fs.writeFileSync(filePath, content, 'utf8');
 }
 
-test('scanSecrets finds password-like assignments and redacts evidence', async () => {
+test('scanSecrets finds password-like assignments and redacts evidence', async (t) => {
   const dir = mkTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const secretValue = 'S'.repeat(24);
   const content = `
@@ -40,8 +41,9 @@ user.password = '${secretValue}';
   assert.equal(findings[0].evidence.includes(secretValue), false);
 });
 
-test('scanSecrets ignores placeholder/example/changeme values and skips tests/', async () => {
+test('scanSecrets ignores placeholder/example/changeme values and skips tests/', async (t) => {
   const dir = mkTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const contentMain = `
 const t = { token: 'example-token-value-XXXXXXXXXXXXXXXX' };
@@ -57,8 +59,9 @@ const s = { secretKey: 'P'.repeat(20) };
   assert.equal(findings.length, 0);
 });
 
-test('scanSqlConcat finds SQL keywords near concatenation even without query/execute', async () => {
+test('scanSqlConcat finds SQL keywords near concatenation even without query/execute', async (t) => {
   const dir = mkTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const sqlKeyword = 'select';
   const content = `

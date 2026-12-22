@@ -17,9 +17,10 @@ function defaultInjectableGit(args, cwd) {
   return String(res.stdout || '');
 }
 
-function defaultRun(cmd, args, cwd) {
+function defaultRun(cmd, args, cwd, env) {
   const res = childProcess.spawnSync(cmd, args, {
     cwd,
+    env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -153,6 +154,17 @@ function sanitizeNotes(notes) {
   return notes;
 }
 
+function scrubChildEnv(srcEnv) {
+  const env = { ...(srcEnv || {}) };
+  const dropRe = /TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL/i;
+  for (const k of Object.keys(env)) {
+    if (dropRe.test(k)) delete env[k];
+  }
+  delete env.SONAR_TOKEN;
+  delete env.GITHUB_TOKEN;
+  return env;
+}
+
 async function runFix(job, opts) {
   if (!opts || typeof opts !== 'object') throw new Error('opts is required');
   const repoDir = opts.repoDir;
@@ -248,7 +260,8 @@ async function runFix(job, opts) {
 
   let runError = null;
   try {
-    const res = run(tirionBin, tirionArgs, repoDir);
+    const childEnv = scrubChildEnv(process.env);
+	    const res = run(tirionBin, tirionArgs, repoDir, childEnv);
     exitCode = res && typeof res.exitCode === 'number' ? res.exitCode : null;
     outcome = res && res.exitCode === 0 ? 'ok' : 'error';
   } catch (e) {

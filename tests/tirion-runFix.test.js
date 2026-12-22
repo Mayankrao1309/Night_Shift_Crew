@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
@@ -31,7 +32,7 @@ function makeGitStub(scenario) {
 }
 
 function makeRunStub(scenario, resultDir, jobId) {
-  return function run(cmd, args, cwd) {
+  return function run(cmd, args, cwd, env) {
     if (scenario.tirionBinaryMissing) {
       const e = new Error('not found');
       e.code = 'ENOENT';
@@ -61,8 +62,13 @@ function readJson(p) {
   return JSON.parse(fs.readFileSync(p, 'utf8'));
 }
 
-test('successful change reports changed', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+function mkTmpRepoDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'tmp-tirion-runFix-'));
+}
+
+test('successful change reports changed', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = {
@@ -98,8 +104,9 @@ test('successful change reports changed', async () => {
   assert.deepEqual(res.changedFiles, ['src/a.js']);
 });
 
-test('no change reports no_change', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+test('no change reports no_change', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = {
@@ -118,8 +125,9 @@ test('no change reports no_change', async () => {
   assert.equal(res.status, 'no_change');
 });
 
-test('permission_fail reports permission_fail', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+test('permission_fail reports permission_fail', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = { id: 'job-perm', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
@@ -131,8 +139,9 @@ test('permission_fail reports permission_fail', async () => {
   assert.equal(res.status, 'permission_fail');
 });
 
-test('exit 75 reports retry', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+test('exit 75 reports retry', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = { id: 'job-retry', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
@@ -144,8 +153,9 @@ test('exit 75 reports retry', async () => {
   assert.equal(res.status, 'retry');
 });
 
-test('dirty working tree returns dirty', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+test('dirty working tree returns dirty', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = { id: 'job-dirty', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
@@ -157,8 +167,9 @@ test('dirty working tree returns dirty', async () => {
   assert.equal(res.status, 'dirty');
 });
 
-test('exit 1 with changes still reported as changed', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+test('exit 1 with changes still reported as changed', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = { id: 'job-changed-even-exit1', lane: 'security', rule: 'x', file: 'src/a.js', line: 1, evidence_redacted: 'e' };
@@ -170,8 +181,9 @@ test('exit 1 with changes still reported as changed', async () => {
   assert.equal(res.status, 'changed');
 });
 
-test('does not save secret-like token in record finalTextRedacted', async () => {
-  const tmp = fs.mkdtempSync(path.join(process.cwd(), 'tmp-tirion-'));
+test('does not save secret-like token in record finalTextRedacted', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repoDir = tmp;
   const resultDir = path.join(tmp, 'results');
   const job = {
@@ -203,4 +215,68 @@ test('does not save secret-like token in record finalTextRedacted', async () => 
   assert.equal(res.status, 'no_change');
   assert.ok(record.finalTextRedacted.includes('[redacted]'));
   assert.equal(record.finalTextRedacted.includes(secretLike), false);
+});
+
+test('runFix scrubs secret-like env vars before spawning tirion', async (t) => {
+  const tmp = mkTmpRepoDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repoDir = tmp;
+  const resultDir = path.join(tmp, 'results');
+
+  const job = {
+    id: 'job-scrub',
+    lane: 'security',
+    rule: 'x',
+    file: 'src/a.js',
+    line: 1,
+    evidence_redacted: 'e',
+  };
+
+  const git = makeGitStub({ porcelain: '', diffNames: '' });
+
+  const oldEnv = { ...process.env };
+  try {
+    const repeated = 'X'.repeat(40);
+    process.env.TOKEN = repeated;
+    process.env.SECRET_PASSWORD = repeated;
+    process.env.API_KEY = repeated;
+    process.env.CREDENTIALS = repeated;
+    process.env.SONAR_TOKEN = repeated;
+    process.env.GITHUB_TOKEN = repeated;
+
+    const run = function run(_cmd, _args, _cwd, env) {
+      assert.equal(typeof env, 'object');
+
+      for (const k of Object.keys(env)) {
+        assert.notMatch(k, /TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL/i);
+        assert.notStrictEqual(k, 'SONAR_TOKEN');
+        assert.notStrictEqual(k, 'GITHUB_TOKEN');
+      }
+
+      // Ensure explicit presence is also blocked.
+      assert.equal(Object.prototype.hasOwnProperty.call(env, 'SONAR_TOKEN'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(env, 'GITHUB_TOKEN'), false);
+
+      // Provide minimal tirion result JSON so runFix can read it.
+      fs.mkdirSync(resultDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(resultDir, `${job.id}.json`),
+        JSON.stringify({
+          outcome: 'done',
+          exit_code: 0,
+          exit_classification: null,
+          session_id: 'sess-1',
+          token_usage: { input: 1, output: 2 },
+          final_text: '',
+        }),
+        'utf8'
+      );
+      return { stdout: '', stderr: '', exitCode: 0 };
+    };
+
+    const res = await runFix(job, { repoDir, resultDir, injectableGit: git, run });
+    assert.equal(res.status, 'no_change');
+  } finally {
+    process.env = oldEnv;
+  }
 });
