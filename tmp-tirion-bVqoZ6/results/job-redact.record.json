@@ -1,0 +1,15 @@
+{
+  "status": "no_change",
+  "branch": "nightshift/job-redact",
+  "notes": "outcome: done",
+  "exitCode": 0,
+  "classification": null,
+  "changedFiles": [],
+  "sessionId": "sess-1",
+  "usage": {
+    "input": 1,
+    "output": 2
+  },
+  "timestamp": "2026-12-22T04:46:36.799Z",
+  "finalTextRedacted": "prefix [redacted] suffix"
+}

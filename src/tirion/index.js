@@ -1,0 +1,386 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const childProcess = require('node:child_process');
+
+function defaultInjectableGit(args, cwd) {
+  const res = childProcess.spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+    throw new Error(`git ${args.join(' ')} failed (exit ${res.status})${stderr ? `: ${stderr}` : ''}`);
+  }
+  return String(res.stdout || '');
+}
+
+function defaultRun(cmd, args, cwd) {
+  const res = childProcess.spawnSync(cmd, args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  // If binary missing, Node may set error.code.
+  if (res.error) {
+    const code = res.error && res.error.code ? String(res.error.code) : 'unknown';
+    if (code === 'ENOENT') {
+      throw new Error(`Tirion binary not found: ${cmd}`);
+    }
+    throw res.error;
+  }
+
+  const stdout = typeof res.stdout === 'string' ? res.stdout : '';
+  const stderr = typeof res.stderr === 'string' ? res.stderr : '';
+  const exitCode = typeof res.status === 'number' ? res.status : -1;
+
+  return { stdout, stderr, exitCode };
+}
+
+function redactedFinalText(finalText) {
+  const txt = typeof finalText === 'string' ? finalText : '';
+  const sliced = txt.slice(0, 500);
+  // Replace every run of >=20 letters/digits.
+  return sliced.replace(/[A-Za-z0-9]{20,}/g, '[redacted]');
+}
+
+function parseResultJson(jsonText) {
+  let data;
+  try {
+    data = JSON.parse(jsonText);
+  } catch {
+    return {};
+  }
+  return data || {};
+}
+
+function buildTaskText(job) {
+  const lane = job && job.lane ? String(job.lane) : 'unknown';
+  const laneSpecific = [];
+
+  if (lane === 'security') {
+    laneSpecific.push(
+      'Security lane: make the smallest change that removes the flaw.',
+      '- eval -> safe parsing',
+      '- Math.random token -> crypto.randomBytes',
+      '- md5 -> sha256',
+      '- SQL string concatenation -> parameterized query object {text, values}'
+    );
+  } else if (lane === 'secrets') {
+    laneSpecific.push(
+      'Secrets lane: follow src/config.js for configuration, and use placeholders from .env.example; .env values must never be embedded or printed.'
+    );
+  } else {
+    laneSpecific.push('Lane: apply the requested fix following the repository security/secrets conventions.');
+  }
+
+  const jobFields = [
+    `Lane: ${lane}`,
+    `Rule: ${job.rule || ''}`,
+    `File: ${job.file || ''}`,
+    `Line: ${job.line || ''}`,
+    `Evidence (redacted): ${job.evidence_redacted || ''}`,
+  ];
+
+  const fixedLaneInstructions = laneSpecific.join('\n');
+
+  return [
+    'Task:',
+    ...jobFields,
+    '',
+    fixedLaneInstructions,
+    '',
+    'Always:',
+    '- touch only the named file unless the lane needs more',
+    '- never print secret values',
+    '- run: node --test',
+    '- report the result',
+    '- NEVER put a raw secret value in the task text (use evidence_redacted only).',
+  ].join('\n');
+}
+
+function ensureDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true });
+}
+
+function listGitChangedFiles(git, repoDir) {
+  let diffNames = '';
+  try {
+    diffNames = git(['diff', '--name-only', 'base..HEAD'], repoDir);
+  } catch {
+    diffNames = '';
+  }
+  const diffFiles = diffNames
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let porcelain = '';
+  try {
+    porcelain = git(['status', '--porcelain'], repoDir);
+  } catch {
+    porcelain = '';
+  }
+
+  const untracked = [];
+  for (const line of porcelain.split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l) continue;
+    // Typical porcelain: '?? file'
+    if (l.startsWith('?? ')) {
+      untracked.push(l.slice(3).trim());
+      continue;
+    }
+  }
+
+  const set = new Set([...diffFiles, ...untracked]);
+  return [...set];
+}
+
+function parseExitDecision({ exitCode, exitClassification, changedFiles }) {
+  if (exitCode === 75) return { status: 'retry' };
+  if (exitCode === 130 || exitCode === 143) return { status: 'cancelled' };
+  if (exitClassification === 'permission_fail') return { status: 'permission_fail' };
+  if (!changedFiles || changedFiles.length === 0) return { status: 'no_change' };
+  return { status: 'changed' };
+}
+
+function sanitizeNotes(notes) {
+  if (typeof notes !== 'string') return notes;
+  return notes;
+}
+
+async function runFix(job, opts) {
+  if (!opts || typeof opts !== 'object') throw new Error('opts is required');
+  const repoDir = opts.repoDir;
+  const resultDir = opts.resultDir;
+  if (!repoDir) throw new Error('opts.repoDir is required');
+  if (!resultDir) throw new Error('opts.resultDir is required');
+
+  const baseBranch = opts.baseBranch || 'main';
+  const timeoutSec = typeof opts.timeoutSec === 'number' ? opts.timeoutSec : 300;
+  const maxRequests = typeof opts.maxRequests === 'number' ? opts.maxRequests : 40;
+  const tirionBin = opts.tirionBin || 'tirion';
+
+  const git = opts.injectableGit || defaultInjectableGit;
+  const run = opts.run || defaultRun;
+
+  ensureDir(resultDir);
+
+  // 1. refuse if not a git repo or not clean
+  let isRepo = true;
+  try {
+    git(['rev-parse', '--is-inside-work-tree'], repoDir);
+  } catch {
+    isRepo = false;
+  }
+  if (!isRepo) {
+    return {
+      status: 'dirty',
+      branch: null,
+      notes: 'repoDir is not a git repo',
+      exitCode: null,
+      classification: null,
+      changedFiles: [],
+      sessionId: null,
+      usage: null,
+    };
+  }
+
+  let statusPorcelain = '';
+  try {
+    statusPorcelain = git(['status', '--porcelain'], repoDir);
+  } catch {
+    statusPorcelain = '';
+  }
+  if (String(statusPorcelain || '').trim() !== '') {
+    return {
+      status: 'dirty',
+      branch: null,
+      notes: 'working tree is not clean',
+      exitCode: null,
+      classification: null,
+      changedFiles: [],
+      sessionId: null,
+      usage: null,
+    };
+  }
+
+  // 2. checkout baseBranch, then create branch nightshift/<job.id>
+  const jobId = job && job.id ? String(job.id) : 'unknown-job';
+  const branch = `nightshift/${jobId}`;
+  git(['checkout', baseBranch], repoDir);
+  git(['checkout', '-B', branch], repoDir);
+
+  // 3. build task
+  const taskText = buildTaskText(job);
+
+  // 4. run tirion
+  const resultFile = path.join(resultDir, `${jobId}.json`);
+  const recordFile = path.join(resultDir, `${jobId}.record.json`);
+
+  const tirionArgs = [
+    '--prompt',
+    taskText,
+    '--access',
+    'workspace',
+    '--prompt-permission-mode',
+    'fail-on-ask',
+    '--format',
+    'result-json',
+    '--result-file',
+    resultFile,
+    '--timeout',
+    String(timeoutSec),
+    '--max-model-requests',
+    String(maxRequests),
+  ];
+
+  let exitCode = null;
+  let classification = null;
+  let outcome = null;
+  let sessionId = null;
+  let usage = null;
+  let finalText = null;
+
+  let runError = null;
+  try {
+    const res = run(tirionBin, tirionArgs, repoDir);
+    exitCode = res && typeof res.exitCode === 'number' ? res.exitCode : null;
+    outcome = res && res.exitCode === 0 ? 'ok' : 'error';
+  } catch (e) {
+    runError = e;
+    exitCode = null;
+  }
+
+  // 5. read result file
+  let resultJson = null;
+  if (fs.existsSync(resultFile)) {
+    const txt = fs.readFileSync(resultFile, 'utf8');
+    resultJson = parseResultJson(txt);
+  }
+
+  const exit_code = resultJson ? resultJson.exit_code : undefined;
+  const exit_classification = resultJson ? resultJson.exit_classification : undefined;
+
+  if (typeof exit_code === 'number') exitCode = exit_code;
+  if (typeof exit_classification === 'string') classification = exit_classification;
+
+  if (resultJson && typeof resultJson.session_id === 'string') sessionId = resultJson.session_id;
+  if (resultJson && typeof resultJson.token_usage !== 'undefined') usage = resultJson.token_usage;
+  if (resultJson && typeof resultJson.outcome === 'string') outcome = resultJson.outcome;
+  if (resultJson && typeof resultJson.final_text !== 'undefined') finalText = resultJson.final_text;
+
+  // 6. compute changedFiles
+  // Prefer diff from current ref range if base..HEAD exists in repo.
+  // Since we switched branches, base..HEAD should exist only if baseBranch ref exists.
+  // In tests we stub git output; changedFiles is computed from stubs.
+  const changedFiles = (() => {
+    let diffFiles = [];
+    try {
+      // use generic git diff against baseBranch
+      const out = git(['diff', '--name-only', `${baseBranch}..HEAD`], repoDir);
+      diffFiles = out
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } catch {
+      diffFiles = [];
+    }
+
+    let porcelain = '';
+    try {
+      porcelain = git(['status', '--porcelain'], repoDir);
+    } catch {
+      porcelain = '';
+    }
+
+    const untracked = [];
+    for (const line of porcelain.split(/\r?\n/)) {
+      const l = line.trim();
+      if (!l) continue;
+      if (l.startsWith('?? ')) untracked.push(l.slice(3).trim());
+    }
+
+    return [...new Set([...diffFiles, ...untracked])];
+  })();
+
+  // 7. decide status
+  const decided = parseExitDecision({ exitCode, exitClassification: classification, changedFiles });
+  const status = decided.status;
+
+  const notesParts = [];
+  if (runError) notesParts.push(`tirion run error: ${runError && runError.message ? runError.message : String(runError)}`);
+  if (outcome) notesParts.push(`outcome: ${outcome}`);
+  const notes = sanitizeNotes(notesParts.join('; '));
+
+  const record = {
+    status,
+    branch,
+    notes,
+    exitCode,
+    classification,
+    changedFiles,
+    sessionId,
+    usage,
+    timestamp: new Date().toISOString(),
+  };
+
+  // 5. final_text redaction stored in record (at most 500 chars)
+  record.finalTextRedacted = redactedFinalText(finalText);
+
+  fs.writeFileSync(recordFile, JSON.stringify(record, null, 2), 'utf8');
+
+  // 8. cleanup for every status except "changed"
+  if (status !== 'changed') {
+    // checkout baseBranch then remove changes? spec says: git checkout -- . , remove untracked, checkout baseBranch, delete branch.
+    try {
+      git(['checkout', '--', '.'], repoDir);
+    } catch {
+      // ignore
+    }
+
+    // Remove untracked files created by the run.
+    // We'll rely on git clean to match stubs in tests; but spec says remove untracked files.
+    try {
+      // git clean -fd removes untracked; keep -fd in repo.
+      git(['clean', '-fd'], repoDir);
+    } catch {
+      // ignore
+    }
+
+    try {
+      git(['checkout', baseBranch], repoDir);
+    } catch {
+      // ignore
+    }
+
+    try {
+      git(['branch', '-D', branch], repoDir);
+    } catch {
+      // ignore
+    }
+  }
+
+  // 9. return record payload
+  return {
+    status,
+    branch,
+    notes,
+    exitCode,
+    classification,
+    changedFiles,
+    sessionId,
+    usage,
+  };
+}
+
+module.exports = {
+  runFix,
+};
+
+// Avoid unused crypto import when security lane wants crypto instructions.
+void crypto;
