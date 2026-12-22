@@ -29,6 +29,17 @@ function redactEvidence(value) {
   return `${first2}...[len=${str.length}]`;
 }
 
+function toRelativePath(file, rootDir) {
+  if (!file || !rootDir) return file;
+  const a = String(file).replace(/\\/g, '/');
+  const b = String(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (a.startsWith(b)) {
+    const rel = a.slice(b.length);
+    return rel.startsWith('/') ? rel.slice(1) : rel;
+  }
+  return a;
+}
+
 function walkDir(root, onFile) {
   const stack = [root];
   while (stack.length) {
@@ -92,7 +103,7 @@ function scanSecrets(dir) {
 
       findings.push({
         source: 'secrets',
-        file: filePath,
+        file: toRelativePath(filePath, dir),
         line: i + 1,
         rule: `secret_assignment:${name.toLowerCase()}`,
         severity: 'high',
@@ -135,7 +146,7 @@ function scanSqlConcat(dir) {
       // Evidence should not include secret/full SQL. Use first 2 chars of the matched token and its length.
       findings.push({
         source: 'sql_concat',
-        file: filePath,
+        file: toRelativePath(filePath, dir),
         line: i + 1,
         rule: `sql_string_concat_near_${sqlWord.toLowerCase()}`,
         severity: 'medium',
@@ -204,4 +215,5 @@ module.exports = {
   scanSecrets,
   scanSqlConcat,
   mergeFindings,
+  toRelativePath,
 };

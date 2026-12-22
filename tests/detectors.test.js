@@ -29,7 +29,7 @@ user.password = '${secretValue}';
 
   const findings = scanSecrets(dir);
   assert.equal(findings.length, 1);
-  assert.equal(findings[0].file, file);
+  assert.equal(findings[0].file, 'a.js');
   assert.equal(findings[0].line, 3);
   assert.equal(findings[0].rule.includes('password'), true);
   assert.equal(findings[0].confidence, 0.8);
@@ -72,7 +72,7 @@ function run(username) {
 
   const findings = scanSqlConcat(dir);
   assert.equal(findings.length, 1);
-  assert.equal(findings[0].file, file);
+  assert.equal(findings[0].file, 'sql.js');
   assert.equal(findings[0].line, 4);
   assert.equal(findings[0].source, 'sql_concat');
   assert.equal(findings[0].confidence, 0.7);
@@ -106,7 +106,7 @@ test('scanSecrets finds three secret assignments with camelCase names', async ()
   assert.ok(rules.some((r) => r.includes('secret_assignment:secret')));
 
   for (const f of findings) {
-    assert.equal(f.file, file);
+    assert.equal(f.file, 'secrets.js');
     assert.ok(f.evidence.includes('...[len=24]'));
     assert.ok(!f.evidence.includes('A'.slice(0, 2)) || f.evidence.includes('...[len=24]'));
   }

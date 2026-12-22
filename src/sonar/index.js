@@ -20,11 +20,20 @@ function configFromEnv() {
 function toRelativePath(projectRootPath, filePath) {
   if (!filePath || !projectRootPath) return filePath;
   const a = String(filePath).replace(/\\/g, '/');
+
+  // Sonar sometimes prefixes components as "<projectKey>:<path>".
+  const prefix = `${projectRootPath}:`;
+  if (a.startsWith(prefix)) {
+    return a.slice(prefix.length);
+  }
+
+  // Also support stripping a path-like project root.
   const b = String(projectRootPath).replace(/\\/g, '/');
   if (a.startsWith(b)) {
     const rel = a.slice(b.length);
     return rel.startsWith('/') ? rel.slice(1) : rel;
   }
+
   return filePath;
 }
 
