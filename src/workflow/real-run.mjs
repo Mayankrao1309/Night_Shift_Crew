@@ -1,0 +1,83 @@
+import { configFromEnv, listIssues } from '../sonar/index.js';
+import { scout } from '../scout/index.js';
+import { classify } from '../classify/index.js';
+import { runFix } from '../tirion/index.js';
+import { verify } from '../verify/index.js';
+
+import { runNightShift } from './runner.mjs';
+
+function missingVars(names) {
+  const missing = names.filter((n) => process.env[n] == null || process.env[n] === '');
+  if (missing.length === 0) return null;
+  return missing;
+}
+
+function printDryRun(jobs) {
+  const first = jobs.slice(0, 5);
+  console.log(`job_count=${jobs.length}`);
+  for (const j of first) {
+    console.log(JSON.stringify({ file: j.file, line: j.line, rule: j.rule }));
+  }
+}
+
+async function buildJobsForDryRun({ sonarCfg }) {
+  const findings = await scout({ targetDir: process.env.NIGHTSHIFT_TARGET_DIR, sonarCfg, listIssues: listIssues, scan: undefined });
+  const classified = classify(findings);
+  const jobs = (classified || []).filter((j) => j && j.decision === 'autofix');
+  return jobs;
+}
+
+async function main() {
+  const cmd = process.argv[2];
+  if (!['start', 'resume', 'dry-run'].includes(cmd)) {
+    console.error(`Usage: node src/workflow/real-run.mjs <start|resume|dry-run>`);
+    process.exit(2);
+  }
+
+  const required = [
+    'NIGHTSHIFT_BASE_BRANCH',
+    'NIGHTSHIFT_OWNER',
+    'NIGHTSHIFT_REPO',
+    'SONAR_URL',
+    'SONAR_ORG',
+    'SONAR_PROJECT',
+    'SONAR_TOKEN',
+    'GITHUB_TOKEN',
+  ];
+  const miss = missingVars(required);
+  if (miss) {
+    console.error(`Missing required environment variables: ${miss.join(', ')}`);
+    process.exit(1);
+  }
+
+  const targetDir = process.env.NIGHTSHIFT_TARGET_DIR || process.cwd();
+  process.env.NIGHTSHIFT_TARGET_DIR = targetDir;
+
+  // Build sonar config via the canonical helper.
+  const sonarCfg = configFromEnv();
+
+  if (cmd === 'dry-run' || process.env.NIGHTSHIFT_DRY_RUN === '1') {
+    const jobs = await buildJobsForDryRun({ sonarCfg });
+    printDryRun(jobs);
+    process.exit(0);
+  }
+
+  const demo = false;
+  const resume = cmd === 'resume';
+
+  // Ensure runner picks up real mode from env (it already imports real scout/classify/runFix/verify).
+  const injected = {
+    runFix,
+    verify,
+  };
+
+  const res = await runNightShift({ demo, resume, injected });
+  if (res && res.status && res.status !== 'succeeded') process.exit(1);
+  process.exit(0);
+}
+
+main().catch((e) => {
+  console.error(e && e.stack ? e.stack : String(e));
+  process.stderr.write(e && e.stack ? e.stack + '\n' : String(e) + '\n');
+  process.exit(1);
+});

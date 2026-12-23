@@ -33,8 +33,19 @@ export function nowIsoDate() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-export function runsDirOf(targetDir) {
-  return `${targetDir}${targetDir.endsWith('runs') ? '' : ''}`; // placeholder not used
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRootDir = (() => {
+  const here = fileURLToPath(import.meta.url);
+  return path.resolve(path.dirname(here), '..', '..');
+})();
+
+export function runsDirOf({ targetDir, demo = false } = {}) {
+  const override = process.env.NIGHTSHIFT_RUNS_DIR;
+  if (override && String(override).trim() !== '') return override;
+  if (demo) return path.join(targetDir, 'runs');
+  return path.join(repoRootDir, 'runs');
 }
 
 export function ensurePosixPath(p) {
@@ -55,28 +66,8 @@ function isRenameRetryableError(e) {
   return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
 }
 
-function renameWithRetrySync(from, to, { retries = 15, minBackoffMs = 20, maxBackoffMs = 100 } = {}) {
-  // Synchronous sleep is fine per request.
-  const fs = require('node:fs');
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      fs.renameSync(from, to);
-      return;
-    } catch (e) {
-      if (!isRenameRetryableError(e)) throw e;
-      if (attempt === retries) throw e;
-      const backoff = minBackoffMs + Math.floor(Math.random() * Math.max(1, maxBackoffMs - minBackoffMs));
-      const end = Date.now() + backoff;
-      while (Date.now() < end) {
-        // spin
-      }
-    }
-  }
-}
-
-async function renameWithRetryAsync(from, to, { retries = 15, minBackoffMs = 20, maxBackoffMs = 100 } = {}) {
+async function renameWithRetry(from, to, { retries = 15, minBackoffMs = 20, maxBackoffMs = 100 } = {}) {
   const fs = await import('node:fs/promises');
-  // fs.promises.rename is a function; keep retry logic in one place.
   const sleep = async (ms) => new Promise((r) => setTimeout(r, ms));
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
@@ -85,7 +76,7 @@ async function renameWithRetryAsync(from, to, { retries = 15, minBackoffMs = 20,
     } catch (e) {
       if (!isRenameRetryableError(e)) throw e;
       if (attempt === retries) throw e;
-      const backoff = minBackoffMs + Math.floor(Math.random() * Math.max(1, maxBackoffMs - minBackoffMs));
+      const backoff = minBackoffMs + Math.floor(Math.random() * (maxBackoffMs - minBackoffMs + 1));
       await sleep(backoff);
     }
   }
@@ -100,20 +91,11 @@ export async function writeAtomicTempRename(filePath, { text, json } = {}) {
   const payload = json !== undefined ? JSON.stringify(json, null, 2) : text;
   if (payload == null) throw new Error('writeAtomicTempRename: missing payload');
   await fs.writeFile(tmp, payload, 'utf8');
-  await renameWithRetryAsync(tmp, filePath);
+  await renameWithRetry(tmp, filePath, { retries: 15, minBackoffMs: 20, maxBackoffMs: 100 });
 }
 
-export function writeAtomicTempRenameSync(filePath, { text, json } = {}) {
-  // Uses fs.renameSync retry loop to reliably surface Windows rename failures.
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const payload = json !== undefined ? JSON.stringify(json, null, 2) : text;
-  if (payload == null) throw new Error('writeAtomicTempRenameSync: missing payload');
-  fs.writeFileSync(tmp, payload, 'utf8');
-  renameWithRetrySync(tmp, filePath);
+export function writeAtomicTempRenameSync() {
+  throw new Error('writeAtomicTempRenameSync is disabled: use async writeAtomicTempRename');
 }
 
 export async function writeJsonAtomic(filePath, data) {

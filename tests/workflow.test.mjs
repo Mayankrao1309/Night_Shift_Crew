@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { runsDirOf } from '../src/workflow/constants.mjs';
 
 function tempDir(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -301,4 +302,91 @@ test('kill-during-verify reruns verify on resume and does not rerun verify for a
     assert.equal(st.verifyRunCount, 1, `Pre-kill verified job ${job.id} verifyRunCount changed; was ${job.verifyRunCount}, now ${st.verifyRunCount}`);
     assert.equal(st.status, 'verified', `Pre-kill verified job ${job.id} status changed to ${st.status}`);
   }
+});
+
+test('real mode runsDirOf defaults to repo-level runs and never nests under NIGHTSHIFT_TARGET_DIR', async () => {
+  const targetDir = tempDir('nightshift-target-');
+  const defaultRuns = runsDirOf({ targetDir, demo: false });
+
+  assert.ok(path.isAbsolute(defaultRuns), 'runsDirOf default should be absolute');
+  assert.ok(
+    !defaultRuns.toLowerCase().startsWith(targetDir.toLowerCase() + path.sep.toLowerCase()),
+    'runsDirOf default must not be inside NIGHTSHIFT_TARGET_DIR',
+  );
+});
+
+test('NIGHTSHIFT_RUNS_DIR override is honored by runsDirOf', async () => {
+  const targetDir = tempDir('nightshift-target-');
+  const overrideDir = path.join(targetDir, 'custom-runs');
+
+  const prev = process.env.NIGHTSHIFT_RUNS_DIR;
+  try {
+    process.env.NIGHTSHIFT_RUNS_DIR = overrideDir;
+    const runs = runsDirOf({ targetDir, demo: false });
+    assert.equal(runs, overrideDir);
+  } finally {
+    if (prev == null) delete process.env.NIGHTSHIFT_RUNS_DIR;
+    else process.env.NIGHTSHIFT_RUNS_DIR = prev;
+  }
+});
+
+test('supervisor restarts failing real runner up to 20 times and exits 0 on success', async () => {
+  const dir = tempDir('nightshift-supervisor-');
+  const runsDir = path.join(dir, 'runs');
+  await fs.promises.mkdir(runsDir, { recursive: true });
+
+  const statePath = path.join(dir, 'attempts.json');
+  const childScript = path.join(dir, 'fake-child.mjs');
+  await fs.promises.writeFile(
+    childScript,
+    [
+      "import fs from 'node:fs/promises';",
+      "const statePath = process.env.NIGHTSHIFT_SUPERVISOR_STATE_PATH;",
+      "let n = 0;",
+      "try { n = JSON.parse(await fs.readFile(statePath,'utf8')).n || 0; } catch {}",
+      "n = n + 1;",
+      "await fs.writeFile(statePath, JSON.stringify({ n }), 'utf8');",
+      "const mode = process.argv[2];",
+      "if (n <= 2) { console.error('failing', n, 'mode', mode); process.exit(1); }",
+      "console.log('success', n, 'mode', mode); process.exit(0);",
+    ].join('\n'),
+    'utf8',
+  );
+
+  const env = {
+    ...process.env,
+    NIGHTSHIFT_TARGET_DIR: dir,
+    NIGHTSHIFT_RUNS_DIR: runsDir,
+    NIGHTSHIFT_SUPERVISOR_CHILD: childScript,
+    NIGHTSHIFT_SUPERVISOR_STATE_PATH: statePath,
+    NIGHTSHIFT_SUPERVISOR_WAIT_MS: '10',
+    NIGHTSHIFT_SUPERVISOR_MAX_RESTARTS: '20',
+  };
+
+  // Print the exact commands for PowerShell visibility.
+  const startCmd = 'node src/workflow/real-run.mjs start';
+  const resumeCmd = 'node src/workflow/real-run.mjs resume';
+  const dryRunCmd = 'node src/workflow/real-run.mjs dry-run';
+  const superviseCmd = 'node scripts/supervise.mjs';
+  console.log('PS start:', startCmd);
+  console.log('PS resume:', resumeCmd);
+  console.log('PS dry-run:', dryRunCmd);
+  console.log('PS supervise:', superviseCmd);
+
+  const child = spawn(process.execPath, ['scripts/supervise.mjs'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (d) => (out += d.toString('utf8')));
+  child.stderr.on('data', (d) => (err += d.toString('utf8')));
+  const code = await new Promise((resolve) => child.on('exit', (c) => resolve(c)));
+  if (code !== 0) {
+    assert.fail(`supervisor exited with code ${code}. stderr:\n${err}\nstdout:\n${out}`);
+  }
+
+  const attemptObj = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.equal(attemptObj.n, 3, 'Expected exactly 3 child attempts: 2 failures then success');
+
+  const supLog = path.join(runsDir, 'supervisor.log');
+  const logTxt = fs.existsSync(supLog) ? fs.readFileSync(supLog, 'utf8') : '';
+  assert.ok(logTxt.includes('restart=1/20') && logTxt.includes('restart=2/20'), 'Expected two logged restarts');
 });

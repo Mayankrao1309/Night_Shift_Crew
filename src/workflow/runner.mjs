@@ -21,6 +21,7 @@ import {
   writeTextAtomic,
   formatWarningLine,
   formatRunJsonlLine,
+  runsDirOf,
 } from './constants.mjs';
 
 import { configFromEnv, listIssues } from '../sonar/index.js';
@@ -49,7 +50,7 @@ export const STEP_LIMIT = 64;
 
 export async function runNightShift({ demo = false, injected }) {
   const targetDir = process.env.NIGHTSHIFT_TARGET_DIR || process.cwd();
-  const runsDir = path.join(targetDir, 'runs');
+  const runsDir = runsDirOf({ targetDir, demo });
   await fs.mkdir(runsDir, { recursive: true });
 
   const dateIso = nowIsoDate();
@@ -99,17 +100,18 @@ export async function runNightShift({ demo = false, injected }) {
   const scoutFn = (opts) => scout(opts);
 
   const queueBuild = await loadOrBuildQueue({
-    targetDir,
-    baseBranch: process.env.NIGHTSHIFT_BASE_BRANCH || 'main',
-    nightshiftMaxJobs: maxJobs,
-    stepLimit: STEP_LIMIT,
-    sonarCfg,
-    listIssues: listIssuesFn,
-    scan: undefined,
-    scoutFn,
-    classifyFn,
-    demo,
-  });
+      targetDir,
+      runsDir,
+      baseBranch: process.env.NIGHTSHIFT_BASE_BRANCH || 'main',
+      nightshiftMaxJobs: maxJobs,
+      stepLimit: STEP_LIMIT,
+      sonarCfg,
+      listIssues: listIssuesFn,
+      scan: undefined,
+      scoutFn,
+      classifyFn,
+      demo,
+    });
 
   const jobs = queueBuild.queue;
 
@@ -148,11 +150,9 @@ export async function runNightShift({ demo = false, injected }) {
       return null;
     }
   };
-  // Use shared temp-write+rename helper with Windows rename retry.
-  const { writeAtomicTempRenameSync } = await import('./constants.mjs');
-  const writeJobStateAtomicSync = (id, obj) => {
-    writeAtomicTempRenameSync(jobStatePath(id), { json: obj });
-  };
+  // Atomic job-state writes (tmp + rename retry).
+  const { writeJsonAtomic } = await import('./constants.mjs');
+  const writeJobStateAtomic = (id, obj) => writeJsonAtomic(jobStatePath(id), obj);
 
   const injectedRunFix = injected?.runFix;
   const injectedVerify = injected?.verify;
@@ -172,13 +172,13 @@ export async function runNightShift({ demo = false, injected }) {
       status: 'fixing',
       fixStartedAt: new Date().toISOString(),
     };
-    writeJobStateAtomicSync(jobId, next);
+    await writeJobStateAtomic(jobId, next);
 
     const workMs = 1000; // demo: long enough that SIGKILL will land mid-fix, ~1s per job
     await sleep(workMs);
 
     const final = { ...next, status: 'fixed', fixedAt: new Date().toISOString() };
-    writeJobStateAtomicSync(jobId, final);
+    await writeJobStateAtomic(jobId, final);
     return { status: 'fixed' };
   }
 
@@ -198,13 +198,13 @@ export async function runNightShift({ demo = false, injected }) {
         status: 'verifying',
         verifyStartedAt: new Date().toISOString(),
       };
-      writeJobStateAtomicSync(jobId, started);
+      await writeJobStateAtomic(jobId, started);
 
       const workMs = process.env.NIGHTSHIFT_DEMO_VERIFY_MS ? Number(process.env.NIGHTSHIFT_DEMO_VERIFY_MS) : 10;
       await sleep(workMs);
 
       const final = { ...started, status: 'verified', verifiedAt: new Date().toISOString(), passed: true };
-      writeJobStateAtomicSync(jobId, final);
+      await writeJobStateAtomic(jobId, final);
       return { passed: true, gate: 'OK' };
     }
 
@@ -221,13 +221,13 @@ export async function runNightShift({ demo = false, injected }) {
       status: 'verifying',
       verifyStartedAt: new Date().toISOString(),
     };
-    writeJobStateAtomicSync(jobId, started);
+    await writeJobStateAtomic(jobId, started);
 
     const workMs = process.env.NIGHTSHIFT_DEMO_VERIFY_MS ? Number(process.env.NIGHTSHIFT_DEMO_VERIFY_MS) : 10;
     await sleep(workMs);
 
     const final = { ...started, status: 'verified', verifiedAt: new Date().toISOString(), passed: true };
-    writeJobStateAtomicSync(jobId, final);
+    await writeJobStateAtomic(jobId, final);
     return { passed: true, gate: 'OK' };
   }
 
@@ -250,7 +250,7 @@ export async function runNightShift({ demo = false, injected }) {
       status: res.status,
       fixRunCount: previousFixRunCount + 1,
     };
-    writeJobStateAtomicSync(jobId, final);
+    await writeJobStateAtomic(jobId, final);
     return res;
   });
 
@@ -269,7 +269,7 @@ export async function runNightShift({ demo = false, injected }) {
       verifyStartedAt: new Date().toISOString(),
       verifyRunCount: (state?.verifyRunCount || 0) + 1,
     };
-    writeJobStateAtomicSync(jobId, started);
+    await writeJobStateAtomic(jobId, started);
 
     const res = await verify(jobsById(jobId), buildVerifyOpts());
     const final = {
@@ -277,7 +277,7 @@ export async function runNightShift({ demo = false, injected }) {
       status: res.passed ? 'verified' : 'failed',
       prNumber: res.prNumber || null,
     };
-    writeJobStateAtomicSync(jobId, final);
+    await writeJobStateAtomic(jobId, final);
     return res;
   });
 

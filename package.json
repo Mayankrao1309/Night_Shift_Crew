@@ -7,7 +7,11 @@
     "test": "tests"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "start": "node src/workflow/real-run.mjs start",
+    "resume": "node src/workflow/real-run.mjs resume",
+    "demo": "node src/workflow/demo-run.mjs",
+    "supervise": "node scripts/supervise.mjs"
   },
   "repository": {
     "type": "git",
