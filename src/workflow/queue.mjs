@@ -1,12 +1,12 @@
 import { computeQueueJobsCap, formatWarningLine, readEnvFloat, readEnvInt, safeJsonParse } from './constants.mjs';
 import { fileExists, readJsonFile, writeJsonAtomic } from './constants.mjs';
 
-export async function loadOrBuildQueue({ targetDir, runsDir, baseBranch, nightshiftMaxJobs, stepLimit, scoutFn, classifyFn, demo }) {
+export async function loadOrBuildQueue({ targetDir, runsDir, baseBranch, nightshiftMaxJobs, stepLimit, scoutFn, classifyFn, demo, forceRebuild = false }) {
   if (!runsDir) throw new Error('loadOrBuildQueue: missing runsDir');
   const queuePath = `${runsDir}/queue.json`;
 
   const existing = (await fileExists(queuePath)) ? await readJsonFile(queuePath) : null;
-  if (existing && Array.isArray(existing.jobs)) return { queue: existing.jobs, runsDir, warning: null, reducedFrom: null };
+  if (!forceRebuild && existing && Array.isArray(existing.jobs)) return { queue: existing.jobs, runsDir, warning: null, reducedFrom: null };
 
   let jobsAll = [];
   if (demo) {

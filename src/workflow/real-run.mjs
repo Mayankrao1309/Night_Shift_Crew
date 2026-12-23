@@ -1,6 +1,6 @@
 import { configFromEnv, listIssues } from '../sonar/index.js';
 import { scout } from '../scout/index.js';
-import { classify } from '../classify/index.js';
+import { buildJobsForDryRun } from './dry-run-jobs.mjs';
 import { runFix } from '../tirion/index.js';
 import { verify } from '../verify/index.js';
 
@@ -20,12 +20,6 @@ function printDryRun(jobs) {
   }
 }
 
-async function buildJobsForDryRun({ sonarCfg }) {
-  const findings = await scout({ targetDir: process.env.NIGHTSHIFT_TARGET_DIR, sonarCfg, listIssues: listIssues, scan: undefined });
-  const classified = classify(findings);
-  const jobs = (classified || []).filter((j) => j && j.decision === 'autofix');
-  return jobs;
-}
 
 async function main() {
   const cmd = process.argv[2];
