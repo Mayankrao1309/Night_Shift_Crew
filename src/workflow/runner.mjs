@@ -25,6 +25,7 @@ import {
 } from './constants.mjs';
 
 import { configFromEnv, listIssues } from '../sonar/index.js';
+import { createSonarListIssuesWrapper } from './sonar-issue-file-wrapper.mjs';
 import { scout } from '../scout/index.js';
 import { getSecretsConfig } from '../config.js';
 import { buildReport } from '../report/index.js';
@@ -94,7 +95,9 @@ export async function runNightShift({ demo = false, injected }) {
 
   // queue builder
   const sonarCfg = demo ? { url: 'http://demo', token: 'demo', org: 'demo', project: 'demo' } : configFromEnv();
-  const listIssuesFn = demo ? async () => [] : listIssues;
+  const listIssuesFn = demo
+    ? async () => []
+    : createSonarListIssuesWrapper(listIssues, { sonarProject: process.env.SONAR_PROJECT || sonarCfg.project });
 
   const classifyFn = (findings) => classify(findings);
   const scoutFn = (opts) => scout(opts);
