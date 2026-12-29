@@ -3,3 +3,6 @@ tmp-tirion-*/
 node_modules/
 .env
 *.log
+
+tmp-tests/
+runs-failed-*/
