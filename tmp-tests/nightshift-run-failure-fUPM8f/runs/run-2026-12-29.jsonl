@@ -1,0 +1,4 @@
+{"kind":"start_queue","at":"2026-12-29T06:13:39.742Z","demo":true}
+{"kind":"queue_reduced_warning","at":"2026-12-29T06:13:39.746Z","droppedJobs":3}
+{"kind":"run_started","at":"2026-12-29T06:13:39.759Z"}
+{"kind":"run_finished","at":"2026-12-29T06:13:39.800Z","status":"failed","nodeId":"patchsmith:job-1","error":"boom"}

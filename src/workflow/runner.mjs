@@ -367,7 +367,55 @@ export async function runNightShift({ demo = false, injected }) {
 
   await log({ kind: 'run_started' });
   const res = await runner.run(workflow, { input: {} });
-  await log({ kind: 'run_finished', status: res.status });
+
+  function redactTokens(text) {
+    if (text == null) return text;
+    return String(text).replace(/\b(ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|squ_[A-Za-z0-9_]+|Bearer [A-Za-z0-9_]+)\b/g, '[redacted]');
+  }
+
+  function findStack(value) {
+    const seen = new Set();
+    const walk = (v) => {
+      if (v == null) return undefined;
+      if (typeof v === 'string') {
+        if (/\n\s*at\s+.+\(.*:\d+:\d+\)/.test(v) || /\bError:\b/.test(v) || /\bat\s+/.test(v)) return v;
+        return undefined;
+      }
+      if (typeof v !== 'object') return undefined;
+      if (seen.has(v)) return undefined;
+      seen.add(v);
+      if (Object.prototype.hasOwnProperty.call(v, 'stack') && typeof v.stack === 'string') return v.stack;
+      for (const k of Object.keys(v)) {
+        const r = walk(v[k]);
+        if (typeof r === 'string') return r;
+      }
+      return undefined;
+    };
+    return walk(value);
+  }
+
+  if (res && res.status && res.status !== 'succeeded') {
+    const failedStep = Array.isArray(res.steps) ? res.steps.find((s) => s && s.status === 'failed') : undefined;
+    const nodeId = failedStep?.nodeId;
+    const errorMessage = failedStep?.error ?? (res.output && typeof res.output === 'object' && 'error' in res.output ? res.output.error : res.statusReason);
+    const stack = findStack({ res, failedStep });
+
+    const message = redactTokens(errorMessage ?? '');
+    const stackText = stack ? redactTokens(stack) : undefined;
+
+    const stderrText = stackText ? `${message}\n${stackText}` : message;
+
+    await log({
+      kind: 'run_finished',
+      status: res.status,
+      ...(nodeId ? { nodeId } : {}),
+      ...(message ? { error: message } : {}),
+      ...(stackText ? { stack: stackText } : {}),
+    });
+    process.stderr.write(stderrText ? stderrText + '\n' : '');
+  } else {
+    await log({ kind: 'run_finished', status: res.status });
+  }
 
   return res;
   } catch (e) {

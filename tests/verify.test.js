@@ -383,7 +383,12 @@ test('existing PR (422) reuses PR number', async (t) => {
 
 test('missing token throws error naming GITHUB_TOKEN', async (t) => {
   const repoDir = mkTmpRepo();
-  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  const old = { ...process.env };
+  t.after(() => {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    process.env = old;
+  });
+  if (process.env.GITHUB_TOKEN) delete process.env.GITHUB_TOKEN;
   const git = makeGitStub({ porcelain: '', diffNames: '' });
 
   await assert.rejects(() => verify({ id: '9', lane: 'security', rule: 'secret_assignment:password', file: 'src/a.js', line: 1, branch: 'nightshift/9' }, {

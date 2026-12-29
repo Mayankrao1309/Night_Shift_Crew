@@ -66,7 +66,28 @@ async function main() {
   };
 
   const res = await runNightShift({ demo, resume, injected });
-  if (res && res.status && res.status !== 'succeeded') process.exit(1);
+  if (res && res.status && res.status !== 'succeeded') {
+    function redactTokens(text) {
+      if (text == null) return text;
+      return String(text).replace(/\b(ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|squ_[A-Za-z0-9_]+|Bearer [A-Za-z0-9_]+)\b/g, '[redacted]');
+    }
+
+    const failedStep = Array.isArray(res.steps) ? res.steps.find((s) => s && s.status === 'failed') : undefined;
+    const nodeId = failedStep?.nodeId;
+    const errorMessage =
+      failedStep?.error ??
+      (res.output && typeof res.output === 'object' && 'error' in res.output ? res.output.error : res.statusReason);
+
+    const errorText = redactTokens(errorMessage ?? res.statusReason ?? '');
+
+    const pieces = [];
+    if (nodeId) pieces.push(`nodeId=${nodeId}`);
+    if (errorText) pieces.push(errorText);
+    const printed = pieces.length > 0 ? pieces.join(' ') : errorText;
+
+    if (printed) console.error(printed);
+    process.exit(1);
+  }
   process.exit(0);
 }
 

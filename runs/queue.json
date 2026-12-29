@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "sec-fb049642",
+      "lane": "security",
+      "rule": "javascript:S1523",
+      "file": "src/calc.js",
+      "line": 14,
+      "severity": "critical",
+      "confidence": 0.85,
+      "sources": [
+        "sonar"
+      ],
+      "evidence_redacted": "javascript:S1523: Make sure that this dynamic injection or execution of code is safe.",
+      "decision": "autofix",
+      "reason": "autofix",
+      "_envVarName": null,
+      "_ruleFamily": "javascript_S1523"
+    },
+    {
+      "id": "sec-92108591",
+      "lane": "security",
+      "rule": "javascript:S4790",
+      "file": "src/hash.js",
+      "line": 15,
+      "severity": "critical",
+      "confidence": 0.85,
+      "sources": [
+        "sonar"
+      ],
+      "evidence_redacted": "javascript:S4790: Make sure this weak hash algorithm is not used in a sensitive context here.",
+      "decision": "autofix",
+      "reason": "autofix",
+      "_envVarName": null,
+      "_ruleFamily": "javascript_S4790"
+    }
+  ],
+  "createdAt": "2026-12-29T05:01:29.333Z",
+  "dropped": 4
+}
