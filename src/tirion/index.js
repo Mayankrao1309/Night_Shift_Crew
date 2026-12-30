@@ -159,7 +159,9 @@ function parseExitDecision({ exitCode, exitClassification, changedFiles }) {
 
 function sanitizeNotes(notes) {
   if (typeof notes !== 'string') return notes;
-  return notes;
+  // Avoid leaking secret-like substrings in runFix output/logs.
+  const dropRe = /(TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL)/ig;
+  return notes.replace(dropRe, '[redacted]');
 }
 
 function scrubChildEnv(srcEnv) {

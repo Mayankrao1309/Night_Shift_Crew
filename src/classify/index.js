@@ -8,8 +8,8 @@ function ruleFamily(rule) {
   return parts.slice(0, 2).join('_');
 }
 
-function sha1Hex(s) {
-  return crypto.createHash('sha1').update(String(s)).digest('hex');
+function sha256Hex(s) {
+  return crypto.createHash('sha256').update(String(s)).digest('hex');
 }
 
 function shouldIgnorePath(file) {
@@ -58,7 +58,7 @@ function classify(findings) {
 
     const fam = ruleFamily(rule);
     const hashInput = `${file}|${line}|${fam}`;
-    const id = `${(laneForRule(rule).lane === 'secrets') ? 'sct-' : 'sec-'}${sha1Hex(hashInput).slice(0, 8)}`;
+    const id = `${(laneForRule(rule).lane === 'secrets') ? 'sct-' : 'sec-'}${sha256Hex(hashInput).slice(0, 8)}`;
 
     const { lane } = laneForRule(rule);
 

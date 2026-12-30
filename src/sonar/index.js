@@ -10,7 +10,7 @@ function requireEnv(name) {
 
 function configFromEnv() {
   return {
-    url: requireEnv('SONAR_URL').replace(/\/+$/, ''),
+    url: requireEnv('SONAR_URL').replace(/\/{1,}$/, ''),
     token: requireEnv('SONAR_TOKEN'),
     org: requireEnv('SONAR_ORG'),
     project: requireEnv('SONAR_PROJECT'),

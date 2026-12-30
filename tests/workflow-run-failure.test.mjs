@@ -1,19 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 
 import path from 'node:path';
 
 import { runNightShift } from '../src/workflow/runner.mjs';
 
 function tempDir(prefix) {
-  const base = path.join(process.cwd(), 'tmp-tests');
-  fs.mkdirSync(base, { recursive: true });
-  return fs.mkdtempSync(path.join(base, prefix));
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('run_finished includes error text when runFix throws boom', async () => {
+test('run_finished includes error text when runFix throws boom', async (t) => {
   const dir = tempDir('nightshift-run-failure-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   process.env.NIGHTSHIFT_TARGET_DIR = dir;
   const runsDir = path.join(dir, 'runs');
 

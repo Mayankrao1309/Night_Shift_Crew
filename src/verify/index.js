@@ -83,7 +83,7 @@ function mergeFindingsByFileRule(findings) {
   for (const f of findings || []) {
     const file = f && f.file ? String(f.file) : '';
     const rule = f && f.rule ? String(f.rule) : '';
-    const line = typeof f && typeof f.line === 'number' ? f.line : undefined;
+    const line = typeof f.line === 'number' ? f.line : undefined;
     const k = `${file}::${rule}`;
     keys.set(k, { file, rule, line });
   }

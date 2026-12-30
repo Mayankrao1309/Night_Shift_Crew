@@ -43,7 +43,7 @@ async function scout(opts = {}) {
     return {
       source: 'sonar',
       file: it && it.file ? String(it.file) : '',
-      line: typeof it && typeof it.line === 'number' ? it.line : 1,
+      line: typeof it.line === 'number' ? it.line : 1,
       rule,
       severity,
       confidence,

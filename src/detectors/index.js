@@ -77,7 +77,7 @@ function scanSecrets(dir) {
 
   // name : 'value'  or name = "value"  or name: `value`
   const assignRe =
-    /(?:\.\s*)?(password\w*|passwd\w*|secret\w*|token\w*|apikey\w*|api_key\w*|key\w*)\s*[:=]\s*(['"`])([^'"`]{16,})\2/i;
+    /(?:\.{0,1}\s*)?(password\w*|passwd\w*|secret\w*|token\w*|apikey\w*|api_key\w*|key\w*)\s*[:=]\s*(['"`])([^'"`\r\n]{16,})\2/i;
 
   const ignoreValueRe = /(example|placeholder|changeme)/i;
 
@@ -199,10 +199,10 @@ function mergeFindings(list) {
   const out = [];
   for (const v of byKey.values()) {
     out.push({
-      source: [...v.source].sort().join(','),
+      source: [...v.source].sort((a, b) => String(a).localeCompare(String(b))).join(','),
       file: v.file,
       line: v.line,
-      rule: [...v.rule].sort().join(','),
+      rule: [...v.rule].sort((a, b) => String(a).localeCompare(String(b))).join(','),
       severity: v.severity,
       confidence: v.confidence,
       evidence: v.evidence,

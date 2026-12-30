@@ -28,6 +28,11 @@ test('configFromEnv reads required variables and throws clearly when missing', a
 
     const cfg = configFromEnv();
     assert.equal(cfg.url, 'https://sonar.example.com');
+
+    // ensure multiple trailing slashes are removed by the rewritten regex
+    process.env.SONAR_URL = 'https://sonar.example.com////';
+    const cfg2 = configFromEnv();
+    assert.equal(cfg2.url, 'https://sonar.example.com');
     assert.equal(cfg.token, 't0k3n');
     assert.equal(cfg.org, 'my-org');
     assert.equal(cfg.project, 'my-project');

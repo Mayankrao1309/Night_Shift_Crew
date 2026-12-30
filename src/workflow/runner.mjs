@@ -25,6 +25,8 @@ import {
 } from './constants.mjs';
 
 import { configFromEnv, listIssues } from '../sonar/index.js';
+import { redactTokens } from './redact.mjs';
+import { FIND_STACK_LINE_RE } from './find-stack-regex.mjs';
 import { scout } from '../scout/index.js';
 import { buildRealModeListIssuesFn } from './build-real-mode-listIssues.mjs';
 import { getSecretsConfig } from '../config.js';
@@ -368,17 +370,14 @@ export async function runNightShift({ demo = false, injected }) {
   await log({ kind: 'run_started' });
   const res = await runner.run(workflow, { input: {} });
 
-  function redactTokens(text) {
-    if (text == null) return text;
-    return String(text).replace(/\b(ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|squ_[A-Za-z0-9_]+|Bearer [A-Za-z0-9_]+)\b/g, '[redacted]');
-  }
+  
 
   function findStack(value) {
     const seen = new Set();
     const walk = (v) => {
       if (v == null) return undefined;
       if (typeof v === 'string') {
-        if (/\n\s*at\s+.+\(.*:\d+:\d+\)/.test(v) || /\bError:\b/.test(v) || /\bat\s+/.test(v)) return v;
+        if (FIND_STACK_LINE_RE.test(v) || /\bError:\b/.test(v) || /\bat\s+/.test(v)) return v;
         return undefined;
       }
       if (typeof v !== 'object') return undefined;
