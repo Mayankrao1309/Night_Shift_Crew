@@ -268,30 +268,74 @@ export async function runNightShift({ demo = false, injected }) {
     return { passed: true, gate: 'OK' };
   }
 
-  const runFixImpl = injectedRunFix || (demo ? demoRunFix : async ({ jobId }) => {
-    const job = jobsById(jobId);
-    const state = await readJobState(jobId);
+  const runFixImpl = injectedRunFix
+    ? async ({ jobId }) => {
+        const job = jobsById(jobId);
+        const state = await readJobState(jobId);
+        if (state && ['fixed', 'verified', 'skipped', 'flagged', 'autofixed'].includes(state.status)) {
+          return { status: state.status };
+        }
+        const previousFixRunCount = state?.fixRunCount || 0;
+        // When an injected runFix is supplied (tests), preserve existing behavior and let the injected stub decide
+        // whether it needs repo preparation.
+        const opts = { ...buildFixOpts(), jobId };
+        const res = await injectedRunFix(job, opts);
+        const final = {
+          ...(state || { id: jobId, fixRunCount: 0, verifyRunCount: 0 }),
+          status: res.status,
+          fixRunCount: previousFixRunCount + 1,
+        };
+        await writeJobStateAtomic(jobId, final);
+        return res;
+      }
+    : (demo ? demoRunFix : async ({ jobId }) => {
+        const job = jobsById(jobId);
+        const state = await readJobState(jobId);
 
-    if (state && ['fixed', 'verified', 'skipped', 'flagged', 'autofixed'].includes(state.status)) {
-      return { status: state.status };
-    }
+        if (state && ['fixed', 'verified', 'skipped', 'flagged', 'autofixed'].includes(state.status)) {
+          return { status: state.status };
+        }
 
-    // If we were killed mid-fix (status='fixing'), run fix again.
-    const previousFixRunCount = state?.fixRunCount || 0;
+        // If we were killed mid-fix (status='fixing'), run fix again.
+        const previousFixRunCount = state?.fixRunCount || 0;
 
-    // prepareRepo before runFix unless state says PR already opened (not modeled in this repo)
-    await prepareRepo(process.env.NIGHTSHIFT_TARGET_DIR, process.env.NIGHTSHIFT_BASE_BRANCH || 'main', jobId, {});
-    const res = await runFix(job, { ...buildFixOpts(), jobId });
-    const final = {
-      ...(state || { id: jobId, fixRunCount: 0, verifyRunCount: 0 }),
-      status: res.status,
-      fixRunCount: previousFixRunCount + 1,
-    };
-    await writeJobStateAtomic(jobId, final);
-    return res;
-  });
+        // prepareRepo before runFix unless state says PR already opened (not modeled in this repo)
+        await prepareRepo(process.env.NIGHTSHIFT_TARGET_DIR, process.env.NIGHTSHIFT_BASE_BRANCH || 'main', jobId, {});
+        const res = await runFix(job, { ...buildFixOpts(), jobId });
+        const final = {
+          ...(state || { id: jobId, fixRunCount: 0, verifyRunCount: 0 }),
+          status: res.status,
+          fixRunCount: previousFixRunCount + 1,
+        };
+        await writeJobStateAtomic(jobId, final);
+        return res;
+      });
 
-  const verifyImpl = injectedVerify || (demo ? demoVerify : async ({ jobId }) => {
+  const verifyImpl = injectedVerify
+    ? async ({ jobId }) => {
+        const state = await readJobState(jobId);
+        if (state && ['verified', 'skipped', 'flagged'].includes(state.status)) {
+          return { passed: state.passed ?? true };
+        }
+        const started = {
+          ...(state || { id: jobId, fixRunCount: 0, verifyRunCount: 0 }),
+          status: 'verifying',
+          verifyStartedAt: new Date().toISOString(),
+          verifyRunCount: (state?.verifyRunCount || 0) + 1,
+        };
+        await writeJobStateAtomic(jobId, started);
+        const job = jobsById(jobId);
+        const opts = buildVerifyOpts();
+        const res = await injectedVerify(job, opts);
+        const final = {
+          ...started,
+          status: res.passed ? 'verified' : 'failed',
+          prNumber: res.prNumber || null,
+        };
+        await writeJobStateAtomic(jobId, final);
+        return res;
+      }
+    : (demo ? demoVerify : async ({ jobId }) => {
     const state = await readJobState(jobId);
 
     // Return saved final decisions without re-running.

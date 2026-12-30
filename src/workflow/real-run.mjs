@@ -1,8 +1,7 @@
 import { configFromEnv, listIssues } from '../sonar/index.js';
 import { scout } from '../scout/index.js';
 import { buildJobsForDryRun } from './dry-run-jobs.mjs';
-import { runFix } from '../tirion/index.js';
-import { verify } from '../verify/index.js';
+
 
 import { runNightShift } from './runner.mjs';
 import { redactTokens } from './redact.mjs';
@@ -60,13 +59,8 @@ async function main() {
   const demo = false;
   const resume = cmd === 'resume';
 
-  // Ensure runner picks up real mode from env (it already imports real scout/classify/runFix/verify).
-  const injected = {
-    runFix,
-    verify,
-  };
-
-  const res = await runNightShift({ demo, resume, injected });
+  // Real mode uses runner's default real implementations (prepareRepo -> runFix(job, opts), verify(job, opts)).
+  const res = await runNightShift({ demo, resume });
   if (res && res.status && res.status !== 'succeeded') {
     
 
