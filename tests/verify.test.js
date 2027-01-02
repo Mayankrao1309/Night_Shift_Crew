@@ -1,108 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
 const { verify } = require('../src/verify');
 
-function mkTmpRepo() {
-  // Use a real temp dir so git/run stubs can still interact with the filesystem if needed.
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'tmp-tirion-verify-'));
-}
+const { mkTmpRepo } = require('./helpers/tmp-repo');
 
-function makeGitStub({ porcelain = '', diffNames = '', revBranch = 'feature/1', calls } = {}) {
-  const out = calls || [];
-  return function git(args, cwd) {
-    out.push({ args: [...args], cwd });
-    const cmd = args[0];
-    if (cmd === 'diff') return diffNames;
-    if (cmd === 'status') return porcelain;
-    if (cmd === 'rev-parse' && args[1] === '--abbrev-ref' && args[2] === 'HEAD') return revBranch;
-    if (cmd === 'rev-parse') return 'true';
-    return '';
-  };
-}
+const { makeGitStubForVerify: makeGitStub } = require('./helpers/fake-git');
 
-function makeRunStub({ shouldThrow = false } = {}) {
-  const fn = async () => {
-    if (shouldThrow) throw new Error('tests failed');
-    return { exitCode: 0 };
-  };
-  return function run(cmd, args, cwd, timeoutMs) {
-    // Validate core expectation.
-    assert.equal(cmd, 'node');
-    assert.deepEqual(args, ['--test']);
-    assert.equal(typeof timeoutMs, 'number');
-    return fn();
-  };
-}
+const { makeRunStubForVerify: makeRunStub } = require('./helpers/run-stub');
 
-function makeFetchStub({ github = {}, sonarStatusByCall = [] } = {}) {
-  let sonarCall = 0;
-  const stub = async (input, init) => {
-    const url = typeof input === 'string' ? input : String(input);
+const { makeFetchStubForVerify: makeFetchStub } = require('./helpers/verify-stubs');
 
-    // Gate polling endpoints.
-    if (url.includes('/api/qualitygates/project_status')) {
-      const status = sonarStatusByCall[sonarCall] !== undefined ? sonarStatusByCall[sonarCall] : undefined;
-      sonarCall++;
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          projectStatus: {
-            status,
-            conditions: (status === 'ERROR')
-              ? [
-                  { metricKey: 'coverage', status: 'ERROR' },
-                  { metricKey: 'dup', status: 'OK' },
-                ]
-              : [],
-          },
-        }),
-      };
-    }
-
-    // PR create.
-    if (url.endsWith('/pulls') && init && init.method === 'POST') {
-      if (github.createStatus) {
-        if (github.createStatus === 422) {
-          return { ok: false, status: 422, json: async () => ({}) };
-        }
-        return { ok: false, status: github.createStatus, json: async () => ({}) };
-      }
-      return {
-        ok: true,
-        status: 201,
-        json: async () => ({ number: 7 }),
-      };
-    }
-
-    // PR lookup on 422.
-    if (url.includes('/pulls?head=')) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ([{ number: 9 }]),
-      };
-    }
-
-    throw new Error(`unexpected fetch: ${url}`);
-  };
-
-  return stub;
-}
-
-function makeSleepStub() {
-  const calls = [];
-  const sleep = async (ms) => {
-    calls.push(ms);
-    return;
-  };
-  sleep.calls = calls;
-  return sleep;
-}
+const { makeSleepStub } = require('./helpers/verify-stubs');
 
 async function runVerifyWithStubs({
   job,

@@ -37,14 +37,7 @@ function toRelativePath(projectRootPath, filePath) {
   return filePath;
 }
 
-async function listIssues(cfg, { pullRequest } = {}) {
-  const url = new URL(`${cfg.url}/api/issues/search`);
-  url.searchParams.set('organization', cfg.org);
-  url.searchParams.set('componentKeys', cfg.project);
-  url.searchParams.set('resolved', 'false');
-  url.searchParams.set('ps', '500');
-  if (pullRequest) url.searchParams.set('pullRequest', pullRequest);
-
+async function sonarFetchAndParse(cfg, url, opName) {
   const res = await globalThis.fetch(url.toString(), {
     method: 'GET',
     headers: {
@@ -61,15 +54,29 @@ async function listIssues(cfg, { pullRequest } = {}) {
       // ignore
     }
     const status = res && typeof res.status === 'number' ? res.status : 'unknown';
-    throw new Error(`Sonar listIssues failed with status ${status}.${bodySnippet}`);
+    // Never include token or headers in the error.
+    throw new Error(`Sonar ${opName} failed with status ${status}.${bodySnippet}`);
   }
 
   let data;
   try {
     data = await res.json();
   } catch (e) {
-    throw new Error(`Sonar listIssues returned invalid JSON: ${e && e.message ? e.message : 'unknown error'}`);
+    throw new Error(`Sonar ${opName} returned invalid JSON: ${e && e.message ? e.message : 'unknown error'}`);
   }
+
+  return data;
+}
+
+async function listIssues(cfg, { pullRequest } = {}) {
+  const url = new URL(`${cfg.url}/api/issues/search`);
+  url.searchParams.set('organization', cfg.org);
+  url.searchParams.set('componentKeys', cfg.project);
+  url.searchParams.set('resolved', 'false');
+  url.searchParams.set('ps', '500');
+  if (pullRequest) url.searchParams.set('pullRequest', pullRequest);
+
+  const data = await sonarFetchAndParse(cfg, url, 'listIssues');
 
   const issues = Array.isArray(data && data.issues) ? data.issues : [];
   return issues.map((it) => {
@@ -93,31 +100,7 @@ async function getGateStatus(cfg, { pullRequest } = {}) {
   url.searchParams.set('projectKey', cfg.project);
   if (pullRequest) url.searchParams.set('pullRequest', pullRequest);
 
-  const res = await globalThis.fetch(url.toString(), {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${cfg.token}`,
-    },
-  });
-
-  if (!res || !res.ok) {
-    let bodySnippet = '';
-    try {
-      const txt = await res.text();
-      bodySnippet = txt ? ` Body: ${txt.slice(0, 200)}` : '';
-    } catch {
-      // ignore
-    }
-    const status = res && typeof res.status === 'number' ? res.status : 'unknown';
-    throw new Error(`Sonar getGateStatus failed with status ${status}.${bodySnippet}`);
-  }
-
-  let data;
-  try {
-    data = await res.json();
-  } catch (e) {
-    throw new Error(`Sonar getGateStatus returned invalid JSON: ${e && e.message ? e.message : 'unknown error'}`);
-  }
+  const data = await sonarFetchAndParse(cfg, url, 'getGateStatus');
 
   const status = data && data.projectStatus ? data.projectStatus.status : undefined;
   const conditions = Array.isArray(data && data.projectStatus ? data.projectStatus.conditions : undefined)
